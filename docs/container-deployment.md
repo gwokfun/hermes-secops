@@ -1,4 +1,4 @@
-# Hermes SecOps v1.2 部署文档
+# SecOps v1.2 部署文档
 
 本文档涵盖 **三容器标准部署（AMD64 / ARM64）** 与 **本地无容器开发部署** 的完整操作、配置参数、持久化方案与排障说明。
 
@@ -39,15 +39,19 @@ diff -u docker-compose.amd64.yml docker-compose.arm64.yml
 ### 3.1 准备环境变量
 
 ```bash
-cp .env.docker.example .env.docker
+make setup-env
 ```
 
-核心配置项说明（`.env.docker`）：
+首次部署时，编辑 `docker/openviking/ov.conf` 中的根密钥、嵌入模型与视觉模型配置。使用该文件时在 `.env.docker` 中指定 `OPENVIKING_CONFIG_FILE=/app/ov-config/ov.conf`。已有卷中配置有效时可沿用默认路径。
+
+部署前设置 `BRIDGE_SERVICE_TOKEN` 和 `OPENVIKING_API_KEY`，后者须与服务端根密钥一致。平台鉴权模式还需 `PLATFORM_GATEWAY_SECRET`。仅在隔离开发环境可显式使用 `AUTH_MODE=dev`。配置实际模型网关，或在本地演示时使用模拟模型。
+
+以下变量在 `.env.docker` 中配置，模板未列出的项可按需添加。
 
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `SECOPS_PORT` | `3000` | 宿主机对外访问端口 |
-| `BRIDGE_SERVICE_TOKEN` | `REPLACE_WITH_INTERNAL_BRIDGE_TOKEN` | `secops` 与 `agent-runtime` 间鉴权令牌，**生产务必替换为高强度随机串** |
+| `BRIDGE_SERVICE_TOKEN` | 仅开发回退值 | `secops` 与 `agent-runtime` 间鉴权令牌，**生产务必替换为高强度随机串** |
 | `AUTH_MODE` | `platform` | 生产默认 `platform`（严格校验平台网关身份头）；本地开发可显式切为 `dev` |
 | `PLATFORM_GATEWAY_SECRET` | 空 | `AUTH_MODE=platform` 时要求受信平台网关在 HTTP/WS 注入的共享密钥头 `X-Platform-Gateway-Secret`（**生产模式必填，未配置将直接拒绝请求返回 401**） |
 | `CORS_ALLOWED_ORIGINS` | 空 | 生产显式允许的跨域来源（逗号分隔），不再使用通配符 `*` |
@@ -56,18 +60,20 @@ cp .env.docker.example .env.docker
 | `MAX_UPLOAD_MB` | `50` | 知识库文档流式上传上限（MB） |
 | `AGNO_CONCURRENCY` | `3` | 所有角色共享的执行槽位上限，另受角色并发配额约束 |
 | `OPENAI_BASE_URL` | 空 | 上游 OpenAI 兼容模型网关地址；启动时自动同步到默认 Provider 与 Profile 配置 |
-| `OPENAI_API_KEY` | 空 | 上游模型网关凭据（只写写入 `0600` `.env`，严禁回显或入日志） |
-| `OPENAI_MODEL` | `qwen3-72b-secops` | 部署默认推理模型名 |
+| `OPENAI_API_KEY` | 空 | 上游模型网关凭据（写入 `0600` `.env`，严禁回显或入日志） |
+| `OPENAI_MODEL` | 空 | 未指定时使用角色的模型配置 |
+| `MCP_GATEWAY_URL` | 空 | 统一网关的 Streamable HTTP 地址。容器内不会自动运行本地演示网关 |
+| `MCP_GATEWAY_TOKEN` | 空 | 网关调用凭据，仅在服务端配置 |
+| `MCP_GATEWAY_TIMEOUT_SEC` | 20 | 网关请求超时秒数 |
 | `ENABLE_FAKE_LLM` | `false` | 生产默认 `false`；仅离线开发联调可设为 `true` |
 | `OPENVIKING_IMAGE` | `ghcr.io/volcengine/openviking:v0.5.6.2` | 锁定的 OpenViking 容器镜像版本（国内可替换对应镜像源同版本 tag） |
 | `OPENVIKING_LOCKED_VERSION` | `0.5.6.2` | 平台健康探测与配置对齐锁定的 OpenViking 版本号 |
 | `OPENVIKING_STRICT_REMOTE` | `true` | 生产默认 `true`，远端 OpenViking 失败时直接报错而不静默降级为本地缓存 |
 | `OPENVIKING_AUTH_MODE` | `trusted` | OpenViking 鉴权模式，默认 `trusted`（仅内网 `secops-net` 可达；每次请求携带网关 `X-API-Key` 并按 `X-OpenViking-User=<profile>` 与 `X-OpenViking-Role=user` 严格隔离） |
 | `OPENVIKING_ACCOUNT` | `default` | OpenViking 租户/账户头（`X-OpenViking-Account`） |
-| `OPENVIKING_API_KEY` | 空 | 对应 OpenViking 服务端 `server.root_api_key`；在 `trusted` 模式下作为内部网关凭据由 Bridge 及内存/临时 `0600` key 文件（`OPENVIKING_KEY_FILE`）提供给 MCP，严禁写入各 Profile `.env` |
+| `OPENVIKING_API_KEY` | 空 | 对应服务端 `server.root_api_key`。Bridge 在进程内按角色请求，服务凭据不写入角色目录 |
+| `WORKFLOW_DATA_DIR` | 本地沿用 `BRIDGE_DATA_DIR` | DBOS 系统库目录。Compose 固定为 `/data/bridge/workflows`，需随 Bridge 卷备份 |
 | `OPENVIKING_CONFIG_FILE` | `/app/.openviking/ov.conf` | OpenViking 配置文件路径；首次启动若未在卷内预设配置，可执行 `make setup-env` 生成 `docker/openviking/ov.conf`（已只读挂载至容器 `/app/ov-config/ov.conf`），并将该变量设为 `/app/ov-config/ov.conf` |
-
-
 
 ### 3.2 构建与启动
 
@@ -130,19 +136,16 @@ make down
 - **Agno** 使用 `bridge/requirements.txt` 中的 3.3.3，模型网关需支持流式 Chat Completions 与工具调用。
 - **OpenViking**：`0.5.6.2`（`OPENVIKING_IMAGE=...:v0.5.6.2`、`OPENVIKING_LOCKED_VERSION=0.5.6.2`）
 
+安装 Node.js 24、Git 和 uv 后，执行以下命令。
+
 ```bash
+make setup
+make dev
+```
 
+服务就绪后访问 `http://127.0.0.1:3000`。默认本地启动模拟模型和演示网关。需要使用真实服务时，在启动环境中设置模型和网关地址与凭据。回归验证使用隔离数据和模拟服务，另开终端执行以下命令。
 
-
-# 2. 准备本地 Python 3.14 虚拟环境（如使用 uv）
-uv venv .venv --python 3.14
-uv pip install --python .venv/bin/python -r backend/requirements.txt -r bridge/requirements.txt
-
-# 3. 安装前端依赖并启动（server.ts 自动拉起 18999 Fake LLM、19000 Bridge、18080 FastAPI 与 3000 前端）
-bun install --frozen-lockfile
-npm run dev
-
-# 4. 运行全链路健康与回归验证
+```bash
 .venv/bin/python scripts/verify.py doctor
 .venv/bin/python scripts/verify.py run --layer all
 .venv/bin/python scripts/verify.py cleanup
@@ -157,8 +160,12 @@ npm run dev
 | `openviking` 拉取镜像超时 | GHCR 网络受限 | 在 `.env.docker` 中设置 `OPENVIKING_IMAGE=openviking-cn-beijing.cr.volces.com/volcengine/openviking:v0.5.6.2` |
 | `secops` 调用返回 `401` | `BRIDGE_SERVICE_TOKEN` 不一致 | 确认 `.env.docker` 中仅配置一份 token 并通过 `--env-file .env.docker` 启动 |
 
-| 无真实模型 Key 无法验证对话 | 未配置 `OPENAI_BASE_URL` 且关闭了 Fake LLM | ARM 开发环境保持 `OPENAI_BASE_URL=` 与 `ENABLE_FAKE_LLM=true` 即可零成本跑通真实 ACP 链路 |
+| 无真实模型 Key 无法验证对话 | 未配置 `OPENAI_BASE_URL` 且关闭了 Fake LLM | ARM 开发环境保持 `OPENAI_BASE_URL=` 与 `ENABLE_FAKE_LLM=true` 即可零成本跑通Agno 执行链路 |
 
-## 从 Hermes 版本切换
+## 从旧版升级
 
-暂停定时触发并排空进行中的任务，备份整个 Bridge 卷、OpenViking 和旧镜像。确认工具授权、模型与技能映射后再启动新镜像。旧看板保留原目录只读查询。Agno 协作在 SQLite 的 `agno_board:<id>` 保存计划和执行快照，DBOS 使用独立系统库。只允许一个调度实例写入。回退时先停写并对账新增业务记录，恢复匹配的旧镜像与卷。
+1. 暂停定时触发，排空运行中的任务，备份 Bridge 和 OpenViking 卷、外部角色文件及旧镜像。保留现有数据卷名。
+2. 使用分发目录或平台角色重建仅存在于宿主机的角色。检查指令、SKILL.md、知识库绑定、模型和网关授权，重新设置凭据。启动时不会扫描或删除用户主目录。旧角色目录中的 `config.yaml` 不再参与执行。
+3. 在部署环境中停用旧跨网节点并撤销其凭据。检查模板、剧本和定时任务中是否仍有跨网任务委派。普通 WAF、威胁情报等网关工具仍可单独授权。原有知识文档需保留备份，可按[知识库说明](../knowledge-base/README.md)导入平台。
+4. 用当前环境模板核对配置，自定义 DBOS 路径使用 `WORKFLOW_DATA_DIR`。只启动一个调度实例。检查 `/bridge/health` 返回 `engine=agno` 和 `agno_version`，运行时面板读取 `runtime_version`。测试角色对话、知识检索、单次任务和自动规划。
+5. 平台历史消息继续可查。旧看板保留原目录只读查询。新协作在 SQLite 的 `agno_board:<id>` 保存计划和执行快照。回退时先停写并对账新增业务记录，恢复匹配的旧镜像与卷。

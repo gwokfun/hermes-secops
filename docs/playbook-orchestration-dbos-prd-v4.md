@@ -1,17 +1,17 @@
-# Hermes SecOps Studio — 安全运营剧本编排方案与产品需求规格说明（DBOS Transact v4.0）
+# SecOps Studio — 安全运营剧本编排方案与产品需求规格说明（DBOS Transact v4.0）
 
 ## 1. 背景与定位
 
-安全运营中心（SOC）日常处置既包含**确定性系统控制流**（告警幂等建档、SLA 超时升级、并行富化、批量 IOC 巡检、人工审批门禁、Webhook/MCP 确定性调用），也包含**非确定性智能体认知研判**（单智能体只读分析、多智能体 Kanban Swarm 协同复核）。
+安全运营中心（SOC）日常处置既包含**确定性系统控制流**（告警幂等建档、SLA 超时升级、并行富化、批量 IOC 巡检、人工审批门禁、Webhook/MCP 确定性调用），也包含**非确定性智能体认知研判**（单智能体只读分析、多智能体分工与协同复核）。
 
-本方案在不引入外部重型中间件（不引入 Temporal Server、Prefect Server、Redis 或 RabbitMQ）的前提下，基于 **DBOS Transact (`dbos==3.7.0`, MIT 开源)** 嵌入式持久化工作流引擎 + **Hermes ACP / Swarm** 智能体运行时 + **Vue Flow** 可视化编排画布，在现有三容器架构（`secops` / `agent-runtime` / `openviking`）内实现轻量、高并发、断点可恢复的 SOC 剧本编排闭环。
+本方案在不引入外部重型中间件（不引入 Temporal Server、Prefect Server、Redis 或 RabbitMQ）的前提下，基于 **DBOS Transact (`dbos==3.7.0`, MIT 开源)** 嵌入式持久化工作流引擎 + **Agno / Swarm** 智能体运行时 + **Vue Flow** 可视化编排画布，在现有三容器架构（`secops` / `agent-runtime` / `openviking`）内实现轻量、高并发、断点可恢复的 SOC 剧本编排闭环。
 
 ---
 
 ## 2. 核心架构设计
 
-### 2.1 为什么选择 DBOS Transact + Hermes
-1. **零额外容器与进程**：DBOS Transact 作为 Python 库直接嵌入 `bridge/main.py`（`19000`），持久化状态落地于 `BRIDGE_DATA_DIR/dbos_playbooks.sqlite`（启用 `WAL` 模式与 `busy_timeout=5000`），与平台业务库 `bridge.db` 解耦互不阻塞。
+### 2.1 为什么选择 DBOS Transact + Agno
+1. **零额外容器与进程**：DBOS Transact 作为 Python 库直接嵌入 `bridge/main.py`（`19000`），持久化状态落地于 `WORKFLOW_DATA_DIR/dbos_playbooks.sqlite`（启用 `WAL` 模式与 `busy_timeout=5000`），与平台业务库 `bridge.db` 解耦互不阻塞。
 2. **原生持久等待与断点恢复**：
    - 使用 `@DBOS.workflow()` 编排剧本主干与并行子分支，使用 `@DBOS.step()` 封装所有非确定性 I/O（HTTP、MCP、受控脚本、智能体调用）。
    - 人工审批（HITL）采用纯开源 MIT 原语 `await DBOS.recv_async(topic, timeout_seconds)` 与 `await DBOS.send_async(run_id, payload, topic)` 实现；等待期间不占用线程或协程池，服务重启后自动从当前步骤恢复。
@@ -19,7 +19,7 @@
    - 断点分叉重放采用 `await DBOS.fork_workflow_async(run_id, start_step)`。
 3. **两级并发隔离**：
    - 外层剧本队列 `playbook_runs_q`（`worker_concurrency=30`）与并行分支队列 `playbook_branch_q`（`worker_concurrency=10`）保障数十个剧本同时在线流转或挂起等待审批。
-   - 内层智能体步骤通过 `_AGENT_STEP_SEM = asyncio.Semaphore(3)` 限流，并直接复用 `AcpRunsService` 与 `SwarmService`，保护底层 ACP 进程池不被突发告警冲垮。
+   - 内层智能体步骤通过 `_AGENT_STEP_SEM = asyncio.Semaphore(3)` 限流，并直接复用 `AgnoRunsService` 与 `SwarmService`，限制突发告警占用的 Agno 执行槽位。
 
 ---
 

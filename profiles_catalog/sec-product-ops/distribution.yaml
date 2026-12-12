@@ -3,7 +3,6 @@ version: 1.0.0
 category: 产品运维
 display_name: 安全产品运维助手
 description: 面向边界 WAF/EDR/防火墙规则排障、误报核查与最小粒度策略调优建议。
-hermes_requires: ">=0.23.1"
 tier: on_demand
 task_concurrency_limit: 3
 model: qwen3-72b-secops

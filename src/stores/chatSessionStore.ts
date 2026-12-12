@@ -178,7 +178,7 @@ function handleWsEvent(event: WsDownstreamEvent, convId: string) {
           tool_name: event.tool_name,
           args_summary: event.args_summary,
           status: 'running',
-          result_summary: '工具执行中（YOLO 自动放行并留痕）...',
+          result_summary: '工具执行中（已记录调用）...',
           has_full_output: false,
         },
       ];
@@ -545,7 +545,7 @@ async function sendMessage(
 function cancelTurn() {
   wsClient?.cancelTurn();
   isStreaming.value = false;
-  notify('已发送中断信号（ACP session/cancel）', 'info');
+  notify('已发送中断信号（取消当前回合）', 'info');
   maybeReleaseIdleConnection();
 }
 

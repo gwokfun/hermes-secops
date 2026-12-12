@@ -11,7 +11,7 @@ def get_playbook_capabilities() -> Dict[str, Any]:
     """
     Return the unified capabilities catalog for the Playbook Studio and AI authoring:
     - 14 node types with default_config
-    - Available Hermes Agent profiles
+    - Available Agno Agent profiles
     - Gateway deterministic security tools
     - Registered MCP servers
     """
@@ -188,7 +188,7 @@ def _synthesize_playbook_dsl(
     # Default / SOAR Triage + HITL Approval + Firewall/EDR response playbook
     name = "AI 编排：高危告警研判与人机协同处置剧本"
     category = "事件处置"
-    description = f"基于自然语言需求「{prompt[:80]}」自动编排的告警富化、Hermes 智能体研判、人工审批挂起（HITL）与自动封禁闭环剧本。"
+    description = f"基于自然语言需求「{prompt[:80]}」自动编排的告警富化、Agno 智能体研判、人工审批挂起（HITL）与自动封禁闭环剧本。"
     trig_type = "trigger_schedule" if is_scheduled else "trigger_webhook"
     trig_label = "定时巡检触发" if is_scheduled else "告警 Webhook 触发"
 
@@ -246,7 +246,7 @@ def _synthesize_playbook_dsl(
             {
                 "id": "n_agent_triage",
                 "type": "agent_single",
-                "label": "Hermes 智能体深度研判",
+                "label": "Agno 智能体深度研判",
                 "position": {"x": 550, "y": 170},
                 "config": {
                     "agent": preferred_agent or "incident-triage",
@@ -338,7 +338,7 @@ def _synthesize_playbook_dsl(
     explanation = (
         "已基于 DBOS Transact 架构为您编排 SOAR 剧本：\n"
         "1. **告警接入与情报富化**：通过 Webhook 接收告警并调用威胁情报网关；\n"
-        "2. **Hermes 智能体研判**：调用 `incident-triage` 进行上下文推理并输出结构化风险评级；\n"
+        "2. **Agno 智能体研判**：调用 `incident-triage` 进行上下文推理并输出结构化风险评级；\n"
         "3. **条件分流与 HITL 审批挂起**：高危告警进入 `logic_approval`（底层 `DBOS.recv_async` 零资源挂起），审批通过后自动下发防火墙封禁并归档。"
     )
 

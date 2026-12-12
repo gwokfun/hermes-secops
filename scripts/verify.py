@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Hermes SecOps v1.2 Minimal Verification CLI (`scripts/verify.py`).
+SecOps v1.2 Minimal Verification CLI (`scripts/verify.py`).
 
 Subcommands:
-  doctor      L3 runtime health check (4 ports, /tmp/hermes-venv, .pydeps 0 symlinks, ACP pool).
+  doctor      L3 runtime health check (4 ports, Agno SDK, .pydeps 0 symlinks, Agno pool).
   run         Run risk-driven layers: --layer L0|L1|L3|L4|all [--group <domains>].
   cleanup     Clean temporary `vrf-` test records and verify default seed profiles & KBs remain intact.
   check-diff  Lightweight L5 maintenance: map git diff files -> affected domains & recommended layers.
@@ -92,13 +92,12 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "backend/main.py",
             "backend/mock_bridge.py",
             "bridge/main.py",
-            "bridge/process_pool.py", "bridge/agno_runtime.py", "bridge/agno_workflow.py", "bridge/requirements.txt",
+            "bridge/process_pool.py",
+            "bridge/agno_runtime.py",
             "bridge/storage.py",
             "bridge/config.py",
-            "bridge/hermes_dashboard_client.py",
             "bridge/profile_distribution.py",
             "bridge/mcp_gateway.py",
-            "bridge/mcp_gateway_mcp.py",
             "src/components/AgentsView.vue",
             "src/components/GatewayToolsSelector.vue",
             "src/components/ProfileUpstreamSyncDrawer.vue",
@@ -112,14 +111,14 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "backend/main.py",
             "backend/mock_bridge.py",
             "bridge/main.py",
-            "bridge/acp_client.py",
             "bridge/storage.py",
             "bridge/openviking_client.py",
-            "bridge/openviking_mcp.py",
+            "bridge/agno_runtime.py",
             "src/components/ChatWorkspace.vue",
             "src/components/PlanExportModal.vue",
             "src/services/googleDrive.ts",
-            "src/data/integrationPlanV12.ts",
+            "src/data/agnoRuntimePlan.ts",
+            "docs/agno-runtime-plan-v1.md",
         ],
         ["L0", "L1", "L3", "L4"],
     ),
@@ -160,6 +159,8 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "backend/mock_bridge.py",
             "bridge/main.py",
             "bridge/swarm_service.py",
+            "bridge/agno_workflow.py",
+            "bridge/agno_runtime.py",
             "bridge/task_templates.py",
             "bridge/storage.py",
             "bridge/config.py",
@@ -177,12 +178,11 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "backend/main.py",
             "backend/mock_bridge.py",
             "bridge/main.py",
-            "bridge/acp_client.py",
-            "bridge/acp_runner.py",
+            "bridge/agno_runner.py",
+            "bridge/agno_runtime.py",
             "bridge/task_templates.py",
             "bridge/scheduler_service.py",
             "bridge/fake_openai_server.py",
-            "bridge/fake_acp_server.py",
             "src/components/tasks/",
         ],
         ["L0", "L1", "L4"],
@@ -216,13 +216,11 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "bridge/main.py",
             "bridge/storage.py",
             "bridge/openviking_client.py",
-            "bridge/openviking_mcp.py",
+            "bridge/agno_runtime.py",
             "bridge/mcp_gateway.py",
             "bridge/local_mcp_gateway.py",
-            "bridge/mcp_gateway_mcp.py",
             "knowledge-base/",
             "scripts/sync_knowledge_base.py",
-            "single-agent/",
             "src/components/KnowledgeMemory.vue",
             "src/components/SkillsLibrary.vue",
             "src/components/ToolsMcpView.vue",
@@ -238,16 +236,12 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "docker-compose.amd64.yml",
             "docker-compose.arm64.yml",
             "docker/",
-            "single-agent/Dockerfile",
-            "single-agent/docker-compose.amd64.yml",
-            "single-agent/docker-compose.arm64.yml",
-            "single-agent/.env.example",
-            "single-agent/scripts/",
             "backend/requirements.txt",
+            "bridge/requirements.txt",
+            "scripts/debug_stage2.sh",
             ".env.example",
             ".env.docker.example",
             ".dockerignore",
-            "scripts/fetch_slim_hermes.sh",
         ],
         ["L3", "L4"],
     ),
@@ -255,8 +249,6 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
 
 _SECRET_PATTERNS = [
     re.compile(r"(X-Bridge-Token[\"']?\s*[:=]\s*[\"']?)([^\"'\s,}]+)", re.IGNORECASE),
-    re.compile(r"(X-Hermes-Session-Token[\"']?\s*[:=]\s*[\"']?)([^\"'\s,}]+)", re.IGNORECASE),
-    re.compile(r"(HERMES_DASHBOARD_SESSION_TOKEN[\"']?\s*[:=]\s*[\"']?)([^\"'\s,}]+)", re.IGNORECASE),
     re.compile(r"(MCP_GATEWAY_TOKEN[\"']?\s*[:=]\s*[\"']?)([^\"'\s,}]+)", re.IGNORECASE),
     re.compile(r"(Bearer\s+)([A-Za-z0-9._\-]+)", re.IGNORECASE),
     re.compile(r"(sk-[A-Za-z0-9_\-]{6,})"),
@@ -353,10 +345,10 @@ def cmd_doctor() -> int:
     checks["ports"] = ports_status
 
     from importlib.metadata import version
-    hermes_bin = "agno"
-    hermes_ok = version("agno") == "3.3.3"
-    checks["agno_sdk"] = {"ok": hermes_ok, "version": version("agno")}
-    if not hermes_ok:
+    agno_package = "agno"
+    agno_ok = version("agno") == "3.3.3"
+    checks["agno_sdk"] = {"ok": agno_ok, "version": version("agno")}
+    if not agno_ok:
         failures.append("Agno SDK version mismatch")
 
     # 3. Check .pydeps has 0 symlinks
@@ -370,7 +362,7 @@ def cmd_doctor() -> int:
     if symlinks != 0:
         failures.append(f".pydeps contains {symlinks} symlink(s)")
 
-    # 4. Check ACP process pool & OpenViking status via Platform Backend
+    # 4. Check Agno profile pool & OpenViking status via Platform Backend
     proc_code, proc_payload = _http_json(f"{BASE_URL}/api/v1/runtime/processes")
     running_procs = []
     ov_health: Dict[str, Any] = {}
@@ -392,10 +384,10 @@ def cmd_doctor() -> int:
         "connected",
         "unreachable",
     )
-    checks["acp_pool"] = {"ok": pool_ok, "running": running_procs}
+    checks["agno_pool"] = {"ok": pool_ok, "running": running_procs}
     checks["openviking"] = {"ok": ov_ok, **ov_health}
     if not pool_ok:
-        failures.append("no active ACP resident process detected via /api/v1/runtime/processes")
+        failures.append("no active Agno resident profile detected via /api/v1/runtime/processes")
     if not ov_ok:
         failures.append(f"invalid openviking runtime status in /api/v1/runtime/processes: {ov_health}")
 
@@ -544,7 +536,7 @@ def cmd_doctor() -> int:
     for k, v in ports_status.items():
         print(f"  - {k}: {'OK' if v['ok'] else 'FAIL'} (HTTP {v['status']})")
     print(f"  - runtime_versions: {'OK' if versions_ok else 'FAIL'} (backend={be_py}, bridge={br_py}, agno={br_agno}, openviking={br_ov})")
-    print(f"  - agno_sdk: {'OK' if hermes_ok else 'FAIL'} ({hermes_bin})")
+    print(f"  - agno_sdk: {'OK' if agno_ok else 'FAIL'} ({agno_package})")
     print(f"  - pydeps_symlinks: {symlinks}")
     print(f"  - profiles_catalog: {'OK' if catalog_ok else 'FAIL'} (live={live_catalog_count}/6, symlinks={catalog_symlinks})")
     print(f"  - mcp_gateway: {'OK' if gw_ok else 'FAIL'} (status={gw_status}, total={gw_total}, cross={gw_cross})")
@@ -663,7 +655,6 @@ def cmd_cleanup() -> int:
 
     removed: Dict[str, int] = {
         "profiles": 0,
-        "native_bindings": 0,
         "conversations": 0,
         "tasks": 0,
         "single_task_templates": 0,
@@ -689,15 +680,6 @@ def cmd_cleanup() -> int:
     if profiles_dir.exists():
         for d in profiles_dir.iterdir():
             if d.is_dir() and d.name.startswith("vrf-"):
-                shutil.rmtree(d, ignore_errors=True)
-                removed["profiles"] += 1
-
-    # 1a. Remove leftover vrf- derived profiles under ~/.hermes/profiles/ (never touch default or non-vrf)
-    hermes_native_home = Path(os.getenv("HERMES_NATIVE_HOME", str(Path.home() / ".hermes"))).expanduser()
-    hermes_native_profiles = hermes_native_home / "profiles"
-    if hermes_native_profiles.exists():
-        for d in hermes_native_profiles.iterdir():
-            if d.is_dir() and d.name.startswith("vrf-") and d.name != "default":
                 shutil.rmtree(d, ignore_errors=True)
                 removed["profiles"] += 1
 
@@ -821,24 +803,6 @@ def cmd_cleanup() -> int:
                                 )
                     except Exception:
                         pass
-
-            # Scrub any vrf- native_profile_bindings entries from kv_state
-            bind_row = cur.execute("SELECT value FROM kv_state WHERE key = 'native_profile_bindings'").fetchone()
-            if bind_row:
-                try:
-                    bindings = json.loads(bind_row[0])
-                    if isinstance(bindings, dict):
-                        kept_bindings = {
-                            k: v for k, v in bindings.items() if not str(k).startswith("vrf-")
-                        }
-                        if len(kept_bindings) != len(bindings):
-                            removed["native_bindings"] += len(bindings) - len(kept_bindings)
-                            cur.execute(
-                                "UPDATE kv_state SET value = ? WHERE key = 'native_profile_bindings'",
-                                (json.dumps(kept_bindings, ensure_ascii=False),),
-                            )
-                except Exception:
-                    pass
 
             # Scrub any vrf- custom KBs & documents from kv_state knowledge_bases JSON (never delete the row!)
             row = cur.execute("SELECT value FROM kv_state WHERE key = 'knowledge_bases'").fetchone()
@@ -1150,8 +1114,21 @@ def cmd_check_diff(diff_range: str, files_arg: str = "") -> int:
     recommended_layers: Set[str] = set()
     unmapped_code_files: List[str] = []
 
+    # Retired modules have no active domain mapping. Their removal still needs full coverage.
+    deleted_files: Set[str] = set()
+    if git_available and not files_arg:
+        rc, out, _ = _run_cmd(["git", "diff", "--name-only", "--diff-filter=D", diff_range or "HEAD"])
+        if rc == 0:
+            deleted_files = set(out.splitlines())
+    removed_sources = []
     for f in sorted(changed_files):
-        if f.startswith((".verification/", "docs/", "artifacts/", "tests/", "scripts/verify.py", "scripts/debug_stage2.sh")) or f.endswith("__init__.py"):
+        if f in deleted_files and f.endswith((".ts", ".tsx", ".vue", ".py", ".sh", ".yml", ".yaml", ".mk")):
+            removed_sources.append(f)
+            for domain, _, layers in DOMAIN_RULES:
+                affected_domains.add(domain)
+                recommended_layers.update(layers)
+            continue
+        if (f.startswith((".verification/", "docs/", "artifacts/", "tests/", "scripts/verify.py")) and f != "docs/agno-runtime-plan-v1.md") or f.endswith("__init__.py"):
             continue
         matched = False
         for domain, prefixes, layers in DOMAIN_RULES:
@@ -1188,6 +1165,7 @@ def cmd_check_diff(diff_range: str, files_arg: str = "") -> int:
         "affected_domains": domains_list,
         "recommended_layers": layers_list,
         "suggested_commands": suggested_cmds,
+        "removed_sources": removed_sources,
         "potential_map_drift_files": unmapped_code_files,
     }
     out_path = _write_evidence("diff_plan.json", plan)
@@ -1207,7 +1185,7 @@ def cmd_check_diff(diff_range: str, files_arg: str = "") -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 Minimal Verification CLI")
+    parser = argparse.ArgumentParser(description="SecOps v1.2 Minimal Verification CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("doctor", help="L3 runtime health check")

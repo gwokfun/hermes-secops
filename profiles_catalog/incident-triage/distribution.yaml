@@ -3,7 +3,6 @@ version: 1.0.0
 category: 事件研判
 display_name: 安全事件研判助手
 description: 面向 SIEM/EDR 高危告警研判、IOC 威胁情报富化与攻击链还原（只查不处置）。
-hermes_requires: ">=0.23.1"
 tier: resident
 task_concurrency_limit: 4
 model: qwen3-72b-secops

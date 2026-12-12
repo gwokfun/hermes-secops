@@ -1,7 +1,7 @@
 """
 Stage 2 Zero-Cost Local OpenAI-Compatible Mock LLM Server.
 
-Allows testing REAL `hermes --yolo acp` locally or in Docker without an API key
+Allows testing Agno locally or in Docker without an API key
 or token spend by pointing `OPENAI_BASE_URL=http://127.0.0.1:18999/v1`.
 
 Supports:
@@ -362,135 +362,9 @@ async def chat_completions(request: Request):
     created = int(time.time())
     last_msg = messages[-1] if messages else {}
     kb_find_tool = _find_kb_tool_name(tools, "kb_find")
-    kanban_complete_tool = _find_tool_name(tools, "kanban_complete")
     called_tools = _tool_calls_made(messages)
 
-    # Native Hermes Kanban Swarm worker flow (when kanban_complete tool is exposed by gateway)
-    if kanban_complete_tool and (
-        "## Swarm protocol" in all_text
-        or "HERMES_KANBAN" in all_text
-        or "Synthesize swarm outputs" in all_text
-        or "Verify swarm outputs" in all_text
-        or "RETRY_SYNTHESIZER" in all_text
-    ):
-        if "[sim:swarm_slow]" in all_text and not called_tools:
-            await asyncio.sleep(15.0)
-
-        is_synthesizer = (
-            "Synthesize swarm outputs" in all_text
-            or "Synthesize the verified worker outputs" in all_text
-            or "RETRY_SYNTHESIZER" in all_text
-        )
-        is_verifier = "Verify swarm outputs" in all_text and not is_synthesizer
-
-        # Step 1: On worker turns, invoke real OpenViking MCP kb_find first when available
-        if (
-            kb_find_tool
-            and not is_synthesizer
-            and not is_verifier
-            and not any(t == kb_find_tool for t in called_tools)
-        ):
-            return _build_tool_call_response(
-                comp_id=comp_id,
-                created=created,
-                model=model,
-                stream=stream,
-                call_id=f"call_swarm_kb_{uuid.uuid4().hex[:6]}",
-                tool_name=kb_find_tool,
-                tool_args=json.dumps({"query": "powershell c2", "limit": 2}, ensure_ascii=False),
-            )
-
-        # Step 2: Complete the Kanban card via native kanban_complete
-        if not any(t == kanban_complete_tool for t in called_tools):
-            if is_synthesizer:
-                if "[sim:bad_swarm_json]" in all_text and "RETRY_SYNTHESIZER" not in all_text:
-                    result_str = "非结构化汇总文本：本次模拟未按 JSON Schema 输出（用于验证无效 done 重试路径）。"
-                    summary_str = "非结构化输出（待校验拦截）"
-                else:
-                    result_str = _build_swarm_synthesizer_result(all_text)
-                    summary_str = "已完成结构化综合研判与逐条验收核对"
-            elif is_verifier:
-                result_str = (
-                    "复核结论：已交叉核对两路只读 Worker 产出与 OpenViking 知识库检索证据；"
-                    "身份登录证据充分，终端侧日志存在数据缺口，请在最终汇总中如实标注 insufficient_evidence。"
-                )
-                summary_str = "Verifier 已完成证据复核与缺口确认"
-            else:
-                raw_tool_out = str(last_msg.get("content") or "") if last_msg.get("role") == "tool" else ""
-                uris = re.findall(r"viking://[^\s\"'<>\\]+", raw_tool_out)
-                uri_note = f"命中知识库 URI：{', '.join(uris[:3])}" if uris else "已核对知识库基线与运行手册"
-                result_str = (
-                    f"只读核查完成（已调用 {kb_find_tool or '只读上下文'}）。{uri_note}。"
-                )
-                summary_str = "只读 Worker 查证完成并提交证据摘要"
-
-            complete_args = json.dumps(
-                {"result": result_str, "summary": summary_str},
-                ensure_ascii=False,
-            )
-            return _build_tool_call_response(
-                comp_id=comp_id,
-                created=created,
-                model=model,
-                stream=stream,
-                call_id=f"call_swarm_done_{uuid.uuid4().hex[:6]}",
-                tool_name=kanban_complete_tool,
-                tool_args=complete_args,
-            )
-
-        # Step 3: After kanban_complete succeeded, end turn cleanly
-        reply_text = "已完成当前 Kanban 协作任务卡片并提交结果。"
-        if not stream:
-            return JSONResponse(
-                {
-                    "id": comp_id,
-                    "object": "chat.completion",
-                    "created": created,
-                    "model": model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": {"role": "assistant", "content": reply_text},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                }
-            )
-
-        async def done_sse():
-            yield (
-                "data: "
-                + json.dumps(
-                    {
-                        "id": comp_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model,
-                        "choices": [{"index": 0, "delta": {"content": reply_text}, "finish_reason": None}],
-                    },
-                    ensure_ascii=False,
-                )
-                + "\n\n"
-            )
-            yield (
-                "data: "
-                + json.dumps(
-                    {
-                        "id": comp_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                    },
-                    ensure_ascii=False,
-                )
-                + "\n\n"
-            )
-            yield "data: [DONE]\n\n"
-
-        return StreamingResponse(done_sse(), media_type="text/event-stream")
-
-    # Turn 1 of [kb_probe]: trigger real Hermes ACP -> MCP stdio tool call (kb_find)
+    # Exercise native Agno tool calls.
     if "[skill_probe]" in user_text and not called_tools and _find_tool_name(tools, "get_skill_instructions"):
         return _build_tool_call_response(comp_id=comp_id,created=created,model=model,stream=stream,
             call_id=f"call_skill_{uuid.uuid4().hex[:8]}",tool_name="get_skill_instructions",
@@ -603,7 +477,7 @@ async def chat_completions(request: Request):
 
         return StreamingResponse(tool_sse_gen(), media_type="text/event-stream")
 
-    # Turn 2 after MCP tool execution: summarize real kb_find result returned by openviking_mcp.py
+    # Turn 2 after MCP tool execution: summarize real kb_find result returned by OpenViking
     if last_msg.get("role") == "tool":
         tool_out = str(last_msg.get("content") or "")
         reply_text = (

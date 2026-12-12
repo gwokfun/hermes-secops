@@ -6,7 +6,7 @@ Every I/O or non-deterministic operation executes inside a bounded executor invo
 - `execute_http_step`: async HTTP call with secret_ref lookup & SSRF metadata guard.
 - `execute_mcp_step`: invokes platform MCP Gateway tools directly.
 - `execute_script_step`: runs lightweight Python data transform in isolated subprocess.
-- `execute_agent_single_step`: reuses `AcpRunsService`.
+- `execute_agent_single_step`: reuses `AgnoRunsService`.
 - `execute_agent_swarm_step`: reuses `SwarmService`.
 """
 

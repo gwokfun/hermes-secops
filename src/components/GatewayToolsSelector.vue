@@ -352,7 +352,7 @@ function clearAll() {
       </div>
 
       <p class="text-[11.5px] text-slate-400">
-        运行时将通过独立只读代理向该 Profile 严格下发已勾选的网关工具白名单，未勾选工具在 ACP / Swarm 中不可见且调用会被拦截。
+        运行时将通过独立只读代理向该 Profile 严格下发已勾选的网关工具白名单，未勾选工具在 Agno / Swarm 中不可见且调用会被拦截。
       </p>
     </template>
   </div>

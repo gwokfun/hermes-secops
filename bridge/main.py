@@ -1,8 +1,6 @@
 """
 Standalone Runtime Agent-Bridge Service (v1.2).
 
-Designed to run inside the Runtime container alongside `hermes-agent` (or locally
-with `fake_acp_server.py` in Stage 1 and `hermes acp --yolo` in Stage 2).
 
 Receives authenticated requests from the Platform Backend (`BRIDGE_MODE=remote`)
 with `X-Bridge-Token`, `X-User-Id`, and `X-User-Role` headers.
@@ -14,30 +12,23 @@ import json
 import logging
 import os
 import re
-import socket
 import sys
 import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from typing import Tuple, Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, File, Header, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from backend.errors import ErrorCode, PlatformApiError, error_response, raise_api_error
-from bridge.acp_runner import AcpRunsService, task_record_to_run, validate_structured_output
+from bridge.agno_runner import AgnoRunsService, task_record_to_run, validate_structured_output
 from bridge.config import (
     bridge_settings,
-    cleanup_mcp_gateway_key_file,
-    cleanup_openviking_key_file,
-    sync_mcp_gateway_key_file,
-    sync_openviking_key_file,
 )
-from bridge.hermes_dashboard_client import hermes_dashboard_client
 from bridge.mcp_gateway import (
     TOOL_NAME_RE,
     McpGatewayClient,
@@ -193,14 +184,10 @@ def _schedule_active_checker(target_type: str, target_id: str) -> bool:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     logger.info(
-        "Starting Agent-Bridge on %s:%s (acp_mode=%s, cmd=%s)",
+        "Starting Agno Bridge on %s:%s",
         bridge_settings.host,
         bridge_settings.port,
-        bridge_settings.acp_mode,
-        bridge_settings.acp_command,
     )
-    sync_openviking_key_file()
-    sync_mcp_gateway_key_file()
     asyncio.create_task(process_pool.startup_residents())
     asyncio.create_task(openviking_client.ensure_remote_bootstrap())
     asyncio.create_task(_sync_mcp_gateway_catalog())
@@ -225,16 +212,13 @@ async def lifespan(_app: FastAPI):
         await playbook_runtime.shutdown()
         await swarm_service.stop_background_dispatcher()
         await process_pool.shutdown_all()
-        await hermes_dashboard_client.close()
         await openviking_client.close()
-        cleanup_openviking_key_file()
-        cleanup_mcp_gateway_key_file()
 
 
 app = FastAPI(
-    title="Hermes Runtime Agent-Bridge (v1.2)",
+    title="Agno Runtime Agent-Bridge (v1.2)",
     version="1.2.0",
-    description="Standalone Runtime bridge managing real ACP stdio subprocesses, Git profile snapshots, and SQLite persistence",
+    description="In-process Agno execution, profile snapshots and SQLite persistence",
     lifespan=lifespan,
 )
 
@@ -242,100 +226,6 @@ app = FastAPI(
 @app.exception_handler(PlatformApiError)
 async def bridge_api_error_handler(_request: Request, exc: PlatformApiError):
     return error_response(exc.status_code, exc.code, exc.message, exc.detail)
-
-
-def _is_mcp_endpoint_reachable(target_url: str, timeout: float = 0.2) -> bool:
-    try:
-        parsed = urlparse(target_url)
-        host = parsed.hostname
-        if not host:
-            return False
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except Exception:
-        return False
-
-
-def _build_session_mcp_servers(
-    profile_name: str, check_reachable: bool = True
-) -> List[Dict[str, Any]]:
-    """Build ACP mcpServers payload: built-in OpenViking L0/L1/L2 stdio MCP + reachable per-Profile HTTP/SSE MCPs."""
-    cfg = storage.get_profile_config(profile_name)
-    servers: List[Dict[str, Any]] = []
-
-    if "openviking_search" in (cfg.get("enabled_toolsets") or []):
-        mcp_script = str(Path(__file__).resolve().parent / "openviking_mcp.py")
-        bound_ids = ",".join(str(x) for x in (cfg.get("bound_kb_ids") or []))
-        mcp_env = [
-            {"name": "PROFILE_NAME", "value": cfg["name"]},
-            {"name": "BOUND_KB_IDS", "value": bound_ids},
-            {"name": "BRIDGE_DATA_DIR", "value": str(bridge_settings.data_dir)},
-            {"name": "OPENVIKING_URL", "value": bridge_settings.openviking_url},
-            {"name": "OPENVIKING_AUTH_MODE", "value": bridge_settings.openviking_auth_mode},
-            {"name": "OPENVIKING_ACCOUNT", "value": bridge_settings.openviking_account},
-            {
-                "name": "OPENVIKING_STRICT_REMOTE",
-                "value": "true" if bridge_settings.openviking_strict_remote else "false",
-            },
-        ]
-        if bridge_settings.openviking_api_key:
-            mcp_env.append({"name": "OPENVIKING_API_KEY", "value": bridge_settings.openviking_api_key})
-        servers.append(
-            {
-                "name": "openviking_kb",
-                "command": sys.executable,
-                "args": ["-u", mcp_script],
-                "env": mcp_env,
-            }
-        )
-
-    gateway_tools = [str(x).strip() for x in (cfg.get("gateway_tools") or []) if str(x).strip()]
-    if gateway_tools and bridge_settings.mcp_gateway_url:
-        gw_script = str(Path(__file__).resolve().parent / "mcp_gateway_mcp.py")
-        gw_env = [
-            {"name": "PROFILE_NAME", "value": cfg["name"]},
-            {"name": "ALLOWED_GATEWAY_TOOLS", "value": json.dumps(gateway_tools, ensure_ascii=False)},
-            {"name": "BRIDGE_DATA_DIR", "value": str(bridge_settings.data_dir)},
-            {"name": "MCP_GATEWAY_URL", "value": bridge_settings.mcp_gateway_url},
-            {"name": "MCP_GATEWAY_TIMEOUT_SEC", "value": str(bridge_settings.mcp_gateway_timeout_sec)},
-        ]
-        if bridge_settings.mcp_gateway_token and bridge_settings.mcp_gateway_key_file:
-            gw_env.append({"name": "MCP_GATEWAY_KEY_FILE", "value": bridge_settings.mcp_gateway_key_file})
-        servers.append(
-            {
-                "name": "secops_gateway",
-                "command": sys.executable,
-                "args": ["-u", gw_script],
-                "env": gw_env,
-            }
-        )
-
-    env_map = storage.read_profile_env(cfg["name"])
-    for srv in cfg.get("mcp_servers") or []:
-        if srv.get("status") == "error":
-            continue
-        transport = str(srv.get("transport") or "").lower()
-        target = str(srv.get("target") or "").strip()
-        if transport not in ("http", "sse") or not target.startswith(("http://", "https://")):
-            continue
-        if check_reachable and not _is_mcp_endpoint_reachable(target):
-            logger.debug("Skipping unreachable external MCP [%s] (%s) for profile %s", srv.get("id"), target, cfg["name"])
-            continue
-        mcp_id = str(srv.get("id") or srv.get("name") or "ext_mcp")
-        safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", mcp_id).strip("_") or "ext_mcp"
-        env_key = f"MCP_{re.sub(r'[^A-Z0-9]', '_', mcp_id.upper())}_SECRET"
-        secret_val = env_map.get(env_key, "")
-        headers = [{"name": "Authorization", "value": f"Bearer {secret_val}"}] if secret_val else []
-        servers.append(
-            {
-                "type": transport,
-                "name": safe_name,
-                "url": target,
-                "headers": headers,
-            }
-        )
-    return servers
 
 
 # ==================== Service Auth & Caller Context ====================
@@ -499,7 +389,7 @@ class CreateRunBody(BaseModel):
     stream: bool = False
 
 
-runs_service = AcpRunsService(mcp_builder=_build_session_mcp_servers)
+runs_service = AgnoRunsService()
 
 
 # ==================== Health ====================
@@ -517,8 +407,6 @@ async def bridge_health():
         "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         "engine": "agno", "agno_version": "3.3.3",
         "openviking_locked_version": bridge_settings.openviking_locked_version,
-        "acp_mode": bridge_settings.acp_mode,
-        "acp_command": bridge_settings.acp_command,
         "data_dir": str(bridge_settings.data_dir),
         "openviking_url": ov_health["url"],
         "openviking_auth_mode": bridge_settings.openviking_auth_mode,
@@ -630,7 +518,7 @@ async def get_tool_output(
     return {"message_id": message_id, "output": output}
 
 
-# ==================== 1b. WebSocket -> Real ACP Stdio Bridge ====================
+# ==================== 1b. WebSocket -> Agno streaming ====================
 
 
 def _extract_tool_text(update: Dict[str, Any]) -> str:
@@ -711,17 +599,17 @@ async def ws_conversation(
             "seq": conv["last_seq"],
             "type": "status",
             "state": "ready",
-            "message": f"已连接独立 Agent-Bridge（运行模式：{bridge_settings.acp_mode}）",
+            "message": "已连接 Agent-Bridge（Agno）",
         }
     )
 
     active_turn: Optional[asyncio.Task] = None
-    active_acp_session: Dict[str, Any] = {"client": None, "session_id": conv.get("acp_session_id")}
+    active_runtime_session: Dict[str, Any] = {"client": None, "session_id": conv.get("runtime_session_id")}
 
     async def run_turn(user_text: str) -> None:
         profile_name = conv["profile"]
         acquired = False
-        acp_session_id: Optional[str] = None
+        runtime_session_id: Optional[str] = None
         client = None
 
         try:
@@ -739,7 +627,7 @@ async def ws_conversation(
             )
             storage.update_conversation_title_if_default(conversation_id, user_text)
 
-            # Cold-start notice if ACP process is stopped
+            # Cold-start notice if Agno profile is stopped
             cfg = storage.get_profile_config(profile_name)
             was_stopped = process_pool.is_stopped(profile_name)
             if was_stopped:
@@ -768,16 +656,13 @@ async def ws_conversation(
                     }
                 )
 
-            # Ensure ACP session on this subprocess with Option C KB MCP + configured Profile MCPs
-            acp_session_id = await client.new_session(
-                cwd=str(storage.profile_dir(profile_name)),
-                mcp_servers=[],
-            )
-            active_acp_session["client"] = client
-            active_acp_session["session_id"] = acp_session_id
-            storage.update_conversation_session(conversation_id, acp_session_id)
+            # Start a new in-process turn with the current profile scope.
+            runtime_session_id = await client.new_session()
+            active_runtime_session["client"] = client
+            active_runtime_session["session_id"] = runtime_session_id
+            storage.update_conversation_session(conversation_id, runtime_session_id)
             process_pool.bind_session_audit_context(
-                profile_name, acp_session_id, "conversation", conversation_id, user_id
+                profile_name, runtime_session_id, "conversation", conversation_id, user_id
             )
 
             # Track streamed assistant buffers and tool calls during this turn
@@ -786,7 +671,7 @@ async def ws_conversation(
             turn_reply_id = f"msg-{uuid.uuid4().hex[:12]}-a"
             last_reply_id: Optional[str] = None
 
-            async def on_acp_update(update: Dict[str, Any]) -> None:
+            async def on_agent_update(update: Dict[str, Any]) -> None:
                 nonlocal last_reply_id
                 kind = update.get("sessionUpdate") or update.get("session_update") or ""
 
@@ -843,7 +728,7 @@ async def ws_conversation(
                         )
                         storage.save_tool_output(msg_id, full_str)
                     summary = _extract_tool_text(update) or (
-                        "工具调用已完成（YOLO 自动放行并留痕）"
+                        "工具调用已完成（已记录调用）"
                         if status_raw == "completed"
                         else f"工具执行结束（状态：{status_raw}）"
                     )
@@ -930,11 +815,11 @@ async def ws_conversation(
             prompt_parts.append(user_text)
             effective_prompt = "\n\n".join(prompt_parts)
 
-            client.register_session_handler(acp_session_id, on_acp_update)
+            client.register_session_handler(runtime_session_id, on_agent_update)
             try:
-                prompt_res = await client.prompt(acp_session_id, effective_prompt, timeout=180.0)
+                prompt_res = await client.prompt(runtime_session_id, effective_prompt, timeout=180.0)
             finally:
-                client.unregister_session_handler(acp_session_id)
+                client.unregister_session_handler(runtime_session_id)
 
             # Persist full assistant messages
             for mid, full_text in text_buffers.items():
@@ -977,8 +862,8 @@ async def ws_conversation(
                     }
                 )
         except asyncio.CancelledError:
-            if client and acp_session_id:
-                await client.cancel_session(acp_session_id)
+            if client and runtime_session_id:
+                await client.cancel_session(runtime_session_id)
             c_seq = storage.next_seq(conversation_id)
             try:
                 await websocket.send_json(
@@ -1003,7 +888,7 @@ async def ws_conversation(
                     "seq": e_seq,
                     "type": "error",
                     "code": ErrorCode.EXECUTION_TIMEOUT,
-                    "message": "ACP 会话执行超时",
+                    "message": "Agno 会话执行超时",
                 }
             )
         except Exception as exc:
@@ -1013,7 +898,7 @@ async def ws_conversation(
                     "seq": e_seq,
                     "type": "error",
                     "code": ErrorCode.EXECUTION_FAILED,
-                    "message": f"ACP 执行异常：{exc}",
+                    "message": f"Agno 执行异常：{exc}",
                 }
             )
         finally:
@@ -1029,9 +914,9 @@ async def ws_conversation(
                 cur = storage.get_conversation_owned(conversation_id, user_id, user_role)
                 await websocket.send_json({"seq": cur["last_seq"], "type": "pong"})
             elif ftype == "cancel":
-                if active_acp_session["client"] and active_acp_session["session_id"]:
-                    await active_acp_session["client"].cancel_session(
-                        active_acp_session["session_id"]
+                if active_runtime_session["client"] and active_runtime_session["session_id"]:
+                    await active_runtime_session["client"].cancel_session(
+                        active_runtime_session["session_id"]
                     )
                 if active_turn and not active_turn.done():
                     active_turn.cancel()
@@ -1040,9 +925,9 @@ async def ws_conversation(
                 if text:
                     active_turn = asyncio.create_task(run_turn(text))
     except WebSocketDisconnect:
-        if active_acp_session["client"] and active_acp_session["session_id"]:
-            await active_acp_session["client"].cancel_session(
-                active_acp_session["session_id"]
+        if active_runtime_session["client"] and active_runtime_session["session_id"]:
+            await active_runtime_session["client"].cancel_session(
+                active_runtime_session["session_id"]
             )
         if active_turn and not active_turn.done():
             active_turn.cancel()
@@ -1111,11 +996,7 @@ async def create_profile(
             )
         pkg = src_info["package"]
         if src_info["direct_reference_on_adopt"]:
-            if src_info["source_scope"] in ("hermes_home_default", "hermes_home_profiles"):
-                storage.set_native_binding(
-                    slug, src_info["dir"], src_info["source_scope"], direct_reference=True
-                )
-                direct_reference = True
+            direct_reference = True
             lineage_mode = "standalone"
         else:
             # Repo Distribution Catalog Profile: install into runtime profiles_dir keeping catalog read-only
@@ -1137,21 +1018,7 @@ async def create_profile(
         synced_revisions = build_baseline_revisions(pkg)
         initial_mcps = copy.deepcopy(pkg.get("mcp_servers") or [])
 
-        if src_info["source_scope"] in ("hermes_home_default", "hermes_home_profiles"):
-            dash_res = await hermes_dashboard_client.create_or_clone_profile(
-                name=slug,
-                clone_from=src_info["slug"],
-                description=body.description or "",
-                soul=body.soul_md or "",
-            )
-            derive_channel = str(dash_res.get("channel") or "hermes_dashboard_api")
-            cloned_path = Path(dash_res["path"])
-            storage.set_native_binding(
-                slug, cloned_path, "hermes_home_profiles", direct_reference=True
-            )
-            direct_reference = True
-        else:
-            derive_channel = "distribution_derive"
+        derive_channel = "distribution_derive"
 
     src_pkg = src_info["package"] if src_info is not None else None
     provided = body.model_fields_set
@@ -1237,6 +1104,7 @@ async def create_profile(
 
     new_cfg: Dict[str, Any] = {
         "name": slug,
+        "direct_reference": direct_reference,
         "display_name": resolved_display_name,
         "description": resolved_description,
         "enabled": True,
@@ -1252,7 +1120,7 @@ async def create_profile(
         "shared_skills": resolved_shared_skills,
         "synced_shared_skills": [],
         "last_skill_sync_at": None,
-        "profile_skills": ["hermes-core-structured-output"],
+        "profile_skills": ["secops-core-structured-output"],
         "bound_kb_ids": resolved_bound_kbs,
         "mcp_servers": initial_mcps,
         "lineage_mode": lineage_mode,
@@ -1513,21 +1381,15 @@ async def delete_profile(
 ):
     cfg = storage.get_profile_config(name)
     slug = cfg["name"]
-    direct_ref = storage.is_direct_reference_profile(slug)
+    direct_ref = cfg["direct_reference"]
     await process_pool.stop_profile(slug)
 
     import shutil
 
     if direct_ref:
+        if delete_files and slug == "default":
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "默认目录仅支持解绑")
         if delete_files:
-            if slug == "default":
-                raise_api_error(
-                    400,
-                    ErrorCode.BAD_REQUEST,
-                    "安全保护：禁止删除 Hermes 默认原生目录 (~/.hermes)，仅支持从平台解绑",
-                )
-            storage.remove_native_binding(slug)
-            await hermes_dashboard_client.delete_profile(slug)
             shutil.rmtree(storage.profiles_dir / slug, ignore_errors=True)
             action = "deleted"
             summary = f"删除原生引用 Profile [{slug}] 及其底层目录"
@@ -1536,7 +1398,6 @@ async def delete_profile(
             meta_file = pdir / "profile_meta.json"
             if meta_file.exists():
                 meta_file.unlink(missing_ok=True)
-            storage.remove_native_binding(slug)
             action = "unbound"
             summary = f"从平台解绑原生 Profile [{slug}]（原生目录文件已完整保留）"
     else:
@@ -1785,6 +1646,8 @@ async def add_profile_mcp(
     caller: CallerContext = Depends(verify_bridge_caller),
 ):
     cfg = storage.get_profile_config(name)
+    if body.transport not in {"http", "sse"} or not body.target.startswith(("http://", "https://")):
+        raise_api_error(400, ErrorCode.BAD_REQUEST, "仅支持 HTTP/SSE MCP 服务")
     secret_val = (body.secret or "").strip()
     mcp_id = f"mcp-{uuid.uuid4().hex[:7]}"
     server = {
@@ -2026,7 +1889,7 @@ async def apply_provider(
     return {"provider": prov, "applied_profiles": applied, "snapshot_id": snap_id}
 
 
-# ==================== 7. Single-Shot Runs & Tasks (Official ACP SDK) ====================
+# ==================== 7. Single-Shot Runs & Tasks (Agno) ====================
 
 
 def _validate_structured_output(raw_text: str, output_schema: Dict[str, Any]) -> Any:
@@ -2187,7 +2050,7 @@ async def list_runtime_processes(_caller: CallerContext = Depends(verify_bridge_
         "idle_timeout_min": bridge_settings.idle_timeout_min,
         "engine": "agno",
         "shared_rss_mb": int(Path("/proc/self/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 1048576 if Path("/proc/self/statm").exists() else None,
-        "hermes_version": "Agno 3.3.3",
+        "runtime_version": "Agno 3.3.3",
         "openviking": ov_health,
         "items": items,
     }

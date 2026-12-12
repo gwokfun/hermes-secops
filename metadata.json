@@ -1,6 +1,6 @@
 {
-  "name": "Hermes SecOps Studio",
-  "description": "基于 TinyRobot 交互范式的安全运营智能体平台原型，涵盖对话工作台、智能体与 Hermes Profile 管理、技能库、MCP 工具库、OpenViking 知识库与记忆管理、模型与实例路由视图。",
+  "name": "SecOps Studio",
+  "description": "基于 TinyRobot 交互范式的安全运营智能体平台原型，涵盖对话工作台、智能体与 Agno Profile 管理、技能库、MCP 工具库、OpenViking 知识库与记忆管理、模型与实例路由视图。",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

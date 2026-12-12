@@ -3,7 +3,6 @@ version: 1.0.0
 category: 威胁狩猎
 display_name: 威胁狩猎与横向移动溯源专员
 description: 基于 ATT&CK 战术假设开展进程链、凭证滥用与东西向流量异常狩猎。
-hermes_requires: ">=0.23.1"
 tier: on_demand
 task_concurrency_limit: 3
 model: qwen3-72b-secops

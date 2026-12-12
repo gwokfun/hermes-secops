@@ -3,7 +3,6 @@ id: soc-severity-sla-and-postmortem-standard
 title: 安全事件分级定性、SLA、审批红线与复盘规范
 direction: 01-incident-response
 kb_id: kb-soc-runbooks
-wiki_path: runbooks/incident-severity-sla-and-postmortem-standard.md
 version: "1.0"
 tags:
   - severity

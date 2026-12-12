@@ -777,11 +777,11 @@ class PlaybookRuntimeManager:
             return
 
         if not self._launched:
-            db_dir = Path(os.environ.get("HERMES_DATA_DIR", ".runtime_data/bridge"))
+            db_dir = Path(os.environ.get("WORKFLOW_DATA_DIR") or os.environ.get("BRIDGE_DATA_DIR", ".runtime_data/bridge"))
             db_dir.mkdir(parents=True, exist_ok=True)
             sqlite_path = db_dir / "dbos_playbooks.sqlite"
             config: DBOSConfig = {
-                "name": "hermes-secops-playbooks",
+                "name": "secops-playbooks",
                 "system_database_url": f"sqlite:///{sqlite_path}",
                 "log_level": "WARNING",
             }
@@ -804,11 +804,11 @@ class PlaybookRuntimeManager:
         if self._launched and _RUNS_QUEUE is not None and _BRANCH_QUEUE is not None:
             return
 
-        db_dir = Path(os.environ.get("HERMES_DATA_DIR", ".runtime_data/bridge"))
+        db_dir = Path(os.environ.get("WORKFLOW_DATA_DIR") or os.environ.get("BRIDGE_DATA_DIR", ".runtime_data/bridge"))
         db_dir.mkdir(parents=True, exist_ok=True)
         sqlite_path = db_dir / "dbos_playbooks.sqlite"
         config: DBOSConfig = {
-            "name": "hermes-secops-playbooks",
+            "name": "secops-playbooks",
             "system_database_url": f"sqlite:///{sqlite_path}",
             "log_level": "WARNING",
         }

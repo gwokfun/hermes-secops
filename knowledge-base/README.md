@@ -1,17 +1,17 @@
 # 安全运营默认知识库语料 (`knowledge-base/`)
 
-本目录存放仓库版本化的安全运营（SecOps）默认知识库资料文档，作为 **`llm-wiki`**（跨网 `single-agent` 本地 Wiki）与 **`OpenViking`**（主平台/隔离区向量知识库）的统一单一事实源（Single Source of Truth）。
+本目录维护平台知识库的 12 份默认文档，支持通过平台接口或直接连接 OpenViking 增量同步。
 
 ## 目录与映射概览
 
-| 方向目录 | 文档数量 | 默认 OpenViking 知识库 (`kb_id`) | 默认 `llm-wiki` 落盘目录 |
-| --- | :---: | --- | --- |
-| `01-incident-response/` | 4 | `kb-soc-runbooks` | `runbooks/` |
-| `02-security-products/` | 3 | `kb-sec-products` | `runbooks/` |
-| `03-business-compliance/` | 2 | `kb-biz-compliance` | `runbooks/` |
-| `04-environment-context/` | 1 | `kb-soc-runbooks` | `entities/` |
-| `05-vulnerability-exposure/` | 1 | `kb-sec-products` | `runbooks/` |
-| `06-threat-intel-attack/` | 1 | `kb-soc-runbooks` | `cases/` |
+| 方向目录 | 文档数量 | 默认 OpenViking 知识库 (`kb_id`) |
+| --- | :---: | --- |
+| `01-incident-response/` | 4 | `kb-soc-runbooks` |
+| `02-security-products/` | 3 | `kb-sec-products` |
+| `03-business-compliance/` | 2 | `kb-biz-compliance` |
+| `04-environment-context/` | 1 | `kb-soc-runbooks` |
+| `05-vulnerability-exposure/` | 1 | `kb-sec-products` |
+| `06-threat-intel-attack/` | 1 | `kb-soc-runbooks` |
 
 完整元数据清单与映射见 [`manifest.json`](./manifest.json)。
 
@@ -19,18 +19,7 @@
 
 仓库内置同步工具 `scripts/sync_knowledge_base.py`，基于文件 SHA-256 哈希自动识别 **新增 / 变更 / 未变化跳过**，支持 `--dry-run` 预演、`--force` 强制覆盖、`--direction` / `--kb-id` 按需过滤。
 
-### 1. 导入或更新到 `llm-wiki`（`single-agent` 本地目录）
-```bash
-.venv/bin/python scripts/sync_knowledge_base.py \
-  --target llm-wiki \
-  --wiki-dir /data/hermes/profiles/default/wiki \
-  --profile default
-```
-- 自动写入 `runbooks/`、`entities/`、`cases/` 子目录，并在 `index.md` 的受管区块内增量维护导航链接（不覆盖运行时沉淀的 `raw/` 笔记与人工页面），同时追加审计记录到 `log.md`。
-- 若同时传入 `--db-path /data/single-agent/single_agent.db`，将在落盘后立即刷新 SQLite FTS5 全文索引。
-- 也可在 `single-agent` 启动时配置环境变量 `SEED_KB_DIR=/path/to/knowledge-base`，首次或更新启动自动同步。
-
-### 2. 导入或更新到直连 `OpenViking` 服务（HTTP API）
+### 1. 导入或更新到直连 `OpenViking` 服务（HTTP API）
 ```bash
 .venv/bin/python scripts/sync_knowledge_base.py \
   --target openviking \
@@ -40,7 +29,7 @@
 ```
 - 自动按 `manifest.json` 建目录（`POST /api/v1/fs/mkdir`），通过两步官方资源接口（`temp_upload` + `POST /api/v1/resources`）导入新增或内容变更的文档，更新前清理旧 URI 避免重复残留，并记录同步状态文件以便后续增量对比。
 
-### 3. 导入或更新到主平台知识库（自动同步平台元数据 + 内嵌/远端 OpenViking）
+### 2. 导入或更新到主平台知识库（自动同步平台元数据 + 内嵌/远端 OpenViking）
 ```bash
 .venv/bin/python scripts/sync_knowledge_base.py \
   --target platform \
@@ -50,7 +39,6 @@
 
 ### Make 快捷命令
 ```bash
-make kb-sync-wiki WIKI_DIR=./tmp-wiki
 make kb-sync-openviking OV_URL=http://127.0.0.1:1933
 make kb-sync-platform BASE_URL=http://127.0.0.1:3000
 ```

@@ -153,7 +153,7 @@ function startBlankPlaybook() {
       {
         id: 'n_triage',
         type: 'agent_single',
-        label: 'Hermes 告警研判',
+        label: 'Agno 告警研判',
         position: { x: 320, y: 160 },
         config: {
           agent: 'incident-triage',
@@ -457,7 +457,7 @@ onBeforeUnmount(() => {
             </span>
           </div>
           <p class="text-xs text-slate-500 mt-0.5">
-            支持常规逻辑节点、自定义工具节点、Hermes 单智能体 / Swarm 协同节点、人机审批休眠唤醒与断点分叉重放
+            支持常规逻辑节点、自定义工具节点、Agno 单智能体 / Swarm 协同节点、人机审批休眠唤醒与断点分叉重放
           </p>
         </div>
 

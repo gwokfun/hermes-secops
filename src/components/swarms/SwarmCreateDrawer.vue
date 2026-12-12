@@ -579,7 +579,7 @@ async function handleSubmit() {
       ),
       idempotency_key: `ui-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     });
-    emit('toast', '协作任务已创建并进入原生看板调度', 'success');
+    emit('toast', '协作任务已创建并进入DBOS 调度', 'success');
     emit('created', res.swarm);
   } catch (err) {
     formError.value =

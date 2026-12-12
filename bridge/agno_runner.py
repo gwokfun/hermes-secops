@@ -15,7 +15,6 @@ from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 from backend.errors import ErrorCode, PlatformApiError, raise_api_error
 from bridge.agno_runtime import AgnoClient
 from bridge.config import bridge_settings
-from bridge.openviking_client import openviking_client
 from bridge.process_pool import process_pool
 from bridge.storage import storage
 from bridge.task_templates import (
@@ -26,7 +25,7 @@ from bridge.task_templates import (
     resolve_template_variables,
 )
 
-logger = logging.getLogger("bridge.acp_runner")
+logger = logging.getLogger("bridge.agno_runner")
 
 
 def _now_iso() -> str:
@@ -80,8 +79,8 @@ class RunExecutionResult:
     tool_calls: List[Dict[str, Any]] = field(default_factory=list)
 
 
-def _normalize_acp_update(update: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
-    """Translate raw ACP `session/update` camelCase payload into a clean RunEvent tuple."""
+def _normalize_agent_update(update: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Translate raw Agno `session/update` camelCase payload into a clean RunEvent tuple."""
     kind = str(update.get("sessionUpdate") or update.get("session_update") or "")
     if kind == "agent_message_chunk":
         content = update.get("content") or {}
@@ -120,8 +119,8 @@ def _normalize_acp_update(update: Dict[str, Any]) -> Optional[Tuple[str, Dict[st
     return None
 
 
-class AcpSession:
-    """Layer 2: Scoped ACP session handle with Queue-backed streaming & guaranteed teardown."""
+class AgnoSession:
+    """Layer 2: Scoped Agno session handle with Queue-backed streaming & guaranteed teardown."""
 
     def __init__(
         self,
@@ -139,23 +138,16 @@ class AcpSession:
         cls,
         client: AgnoClient,
         *,
-        cwd: str,
-        mcp_servers: Optional[List[Dict[str, Any]]] = None,
-        mode_id: str = "dont_ask",
         on_opened: Optional[Callable[[str], None]] = None,
-    ) -> AsyncIterator["AcpSession"]:
-        session_id = await client.new_session(
-            cwd=cwd,
-            mcp_servers=mcp_servers or [],
-            mode_id=mode_id,
-        )
+    ) -> AsyncIterator["AgnoSession"]:
+        session_id = await client.new_session()
         if on_opened:
             on_opened(session_id)
 
         queue: asyncio.Queue[Optional[Tuple[str, Dict[str, Any]]]] = asyncio.Queue()
 
         async def _on_update(update: Dict[str, Any]) -> None:
-            normalized = _normalize_acp_update(update)
+            normalized = _normalize_agent_update(update)
             if normalized is not None:
                 await queue.put(normalized)
 
@@ -294,14 +286,10 @@ def task_record_to_run(task: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-class AcpRunsService:
-    """Layer 3: Concurrency-controlled, persistent single-shot Runs facade over ACP SDK."""
+class AgnoRunsService:
+    """Layer 3: Concurrency-controlled, persistent single-shot Runs facade over Agno SDK."""
 
-    def __init__(
-        self,
-        mcp_builder: Callable[[str], List[Dict[str, Any]]],
-    ) -> None:
-        self._mcp_builder = mcp_builder
+    def __init__(self) -> None:
         self._handles: Dict[str, asyncio.Task] = {}
         self._hubs: Dict[str, _RunEventHub] = {}
         self._sems: Dict[str, Tuple[int, asyncio.Semaphore]] = {}
@@ -697,11 +685,8 @@ class AcpRunsService:
                         },
                     )
 
-                async with AcpSession.open(
+                async with AgnoSession.open(
                     client,
-                    cwd=str(storage.profile_dir(agent_name)),
-                    mcp_servers=[],
-                    mode_id="dont_ask",
                     on_opened=_on_opened,
                 ) as session:
                     async for ev_name, ev_data in session.stream(

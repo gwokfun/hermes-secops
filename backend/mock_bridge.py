@@ -45,7 +45,7 @@ class MockBridgeStore:
     """
     Stateful in-memory simulation of the Runtime container's agent-bridge (v1.2).
     Used when BRIDGE_MODE=mock so frontend & platform backend can develop/verify full v1.2 contracts
-    without a live Hermes 0.23.1 + OpenViking container.
+    without a live 平台 + OpenViking container.
     """
 
     def __init__(self) -> None:
@@ -115,7 +115,7 @@ class MockBridgeStore:
                 "id": "terminal_exec",
                 "name": "terminal_exec",
                 "category": "高危执行（受限）",
-                "desc": "在 profile 隔离目录内执行受限诊断命令（YOLO 下谨慎授予）",
+                "desc": "在 profile 隔离目录内执行受限诊断命令（策略标签）",
                 "risk_level": "high",
                 "is_default": False,
             },
@@ -250,24 +250,24 @@ class MockBridgeStore:
         # Machine-level built-in skills (Dashboard read-only catalog)
         self.machine_skills: List[Dict[str, Any]] = [
             {
-                "name": "hermes-core-structured-output",
+                "name": "secops-core-structured-output",
                 "title": "结构化研判输出规范（内置）",
                 "category": "系统内置",
                 "source": "machine",
                 "read_only": True,
-                "version": "0.23.1",
-                "description": "Hermes 0.23.1 镜像内置技能，保证单次任务与工作台输出严格遵循 JSON Schema。",
-                "content": "# Hermes Built-in Structured Output\n\n随 Hermes 0.23.1 运行时发布（只读）。用于规范 JSON Schema 约束输出。",
+                "version": "3.3.3",
+                "description": "平台 镜像内置技能，保证单次任务与工作台输出严格遵循 JSON Schema。",
+                "content": "# Agno Built-in Structured Output\n\n随 平台 运行时发布（只读）。用于规范 JSON Schema 约束输出。",
             },
             {
-                "name": "hermes-secops-log-parser",
+                "name": "secops-log-parser",
                 "title": "安全日志字段解析器（内置）",
                 "category": "日志与取证",
                 "source": "machine",
                 "read_only": True,
-                "version": "0.23.1",
+                "version": "3.3.3",
                 "description": "解析常见 CEF / Syslog / EDR JSON 告警字段，提取关键实体与时间线。",
-                "content": "# SecOps Log Parser\n\n随 Hermes 0.23.1 运行时发布（只读）。支持 CEF、Syslog 及主流 EDR 告警 JSON 提取。",
+                "content": "# SecOps Log Parser\n\n随 平台 运行时发布（只读）。支持 CEF、Syslog 及主流 EDR 告警 JSON 提取。",
             },
         ]
 
@@ -302,7 +302,7 @@ class MockBridgeStore:
                 "shared_skills": ["alert-triage-sop", "ioc-enrichment-report"],
                 "synced_shared_skills": ["alert-triage-sop", "ioc-enrichment-report"],
                 "last_skill_sync_at": "2026-11-28 06:10:00",
-                "profile_skills": ["hermes-core-structured-output", "hermes-secops-log-parser"],
+                "profile_skills": ["secops-core-structured-output", "secops-log-parser"],
                 "bound_kb_ids": ["kb-playbook", "kb-threat-intel"],
                 "gateway_tools": [
                     "siem/search_alerts",
@@ -369,7 +369,7 @@ class MockBridgeStore:
                 "shared_skills": ["waf-false-positive-check"],
                 "synced_shared_skills": ["waf-false-positive-check"],
                 "last_skill_sync_at": "2026-11-28 05:30:00",
-                "profile_skills": ["hermes-core-structured-output"],
+                "profile_skills": ["secops-core-structured-output"],
                 "bound_kb_ids": ["kb-product-ops"],
                 "gateway_tools": [
                     "waf/list_rules",
@@ -702,7 +702,7 @@ class MockBridgeStore:
             ],
         }
 
-        # Audit logs: permission_log (YOLO auto-allow) & mgmt_audit
+        # Audit logs: permission_log (tool usage) & mgmt_audit
         self.permission_logs: List[Dict[str, Any]] = [
             {
                 "id": "perm-001",
@@ -712,7 +712,7 @@ class MockBridgeStore:
                 "user_id": "analyst-zhang",
                 "tool_name": "siem_query",
                 "args_summary": "host=prod-app-07.corp.local, window=24h",
-                "decision": "yolo_auto_allow",
+                "decision": "tool_invoked",
                 "risk_level": "low",
                 "timestamp": "2026-11-28 06:45:04",
             },
@@ -724,7 +724,7 @@ class MockBridgeStore:
                 "user_id": "analyst-zhang",
                 "tool_name": "threat_intel_lookup",
                 "args_summary": "ioc=185.220.101.42",
-                "decision": "yolo_auto_allow",
+                "decision": "tool_invoked",
                 "risk_level": "low",
                 "timestamp": "2026-11-28 06:45:06",
             },
@@ -858,7 +858,7 @@ class MockBridgeStore:
                 rt["status"] = "pending_recycle"
 
     def _ensure_process_started(self, profile_name: str) -> Tuple[bool, Dict[str, Any]]:
-        """Start ACP process on demand with max_processes LRU eviction check."""
+        """Start Agno profile on demand with max_processes LRU eviction check."""
         p = self.profiles.get(profile_name)
         if not p or not p["enabled"]:
             raise_api_error(
@@ -978,38 +978,6 @@ class MockBridgeStore:
                     "bound_kb_ids": ["kb-soc-runbooks"],
                 },
             },
-            {
-                "source_id": "hermes_default:default",
-                "slug": "default",
-                "source_scope": "hermes_home_default",
-                "category": "宿主机原生",
-                "display_name": "Hermes 默认原生 Profile (default)",
-                "description": "Hermes 运行时默认原生 Profile（直接引用 ~/.hermes 目录，与 CLI 实时共享）",
-                "version": None,
-                "already_managed": "default" in self.profiles,
-                "can_adopt": "default" not in self.profiles,
-                "can_derive": True,
-                "direct_reference_on_adopt": True,
-                "detected_files": ["SOUL.md", "skills/"],
-                "skills": [],
-                "upstream_mcp_count": 0,
-                "has_env": True,
-                "prefill": {
-                    "name": "default",
-                    "display_name": "Hermes 默认原生 Profile (default)",
-                    "description": "原生 Hermes Profile [default]",
-                    "tier": "on_demand",
-                    "task_concurrency_limit": DEFAULT_TASK_CONCURRENCY_LIMIT,
-                    "model": "qwen3-72b-secops",
-                    "provider_id": "prov-internal-gateway",
-                    "reasoning_effort": "Medium",
-                    "agents_md": "# Hermes 默认原生 Profile (AGENTS.md)\n\n- 严格遵循只读分析边界。\n",
-                    "soul_md": "# 角色定位 (SOUL.md)\n\n你是 Hermes 运行时内置默认智能体。\n",
-                    "enabled_toolsets": ["openviking_search", "web_search", "read_file"],
-                    "shared_skills": [],
-                    "bound_kb_ids": [],
-                },
-            },
         ]
         for p in self.profiles.values():
             items.append(
@@ -1051,7 +1019,7 @@ class MockBridgeStore:
             "summary": {
                 "total": len(items),
                 "catalog_count": 1,
-                "host_native_count": 1,
+                "host_native_count": 0,
                 "platform_count": len(self.profiles),
                 "adoptable_count": sum(1 for x in items if x["can_adopt"]),
             },
@@ -1191,7 +1159,7 @@ class MockBridgeStore:
             "shared_skills": list(payload.get("shared_skills") or []),
             "synced_shared_skills": [],
             "last_skill_sync_at": None,
-            "profile_skills": ["hermes-core-structured-output"],
+            "profile_skills": ["secops-core-structured-output"],
             "bound_kb_ids": list(payload.get("bound_kb_ids") or []),
             "gateway_tools": list(payload.get("gateway_tools") or []),
             "mcp_servers": [],
@@ -1299,7 +1267,7 @@ class MockBridgeStore:
                 "operator": user.username,
                 "profile": name,
                 "endpoint": f"POST /api/v1/profiles/{name}/restart",
-                "summary": f"手动触发 Profile [{name}] ACP 进程立即重启生效（新 PID {rt['pid']}）",
+                "summary": f"手动触发 Profile [{name}] Agno 角色立即重启生效（新 PID {rt['pid']}）",
                 "snapshot_id": self.snapshots[0]["id"] if self.snapshots else "-",
                 "high_risk": False,
                 "timestamp": _now_iso(),
@@ -1922,7 +1890,7 @@ class MockBridgeStore:
                 if conv["title"].startswith("与「"):
                     conv["title"] = user_text[:28]
 
-                # 2. Check / Cold-start ACP process (v1.2 §5.3)
+                # 2. Check / Cold-start Agno profile (v1.2 §5.3)
                 p = self.profiles.get(profile_name)
                 if not p or not p["enabled"]:
                     await websocket.send_json(
@@ -1943,7 +1911,7 @@ class MockBridgeStore:
                             "seq": conv["last_seq"],
                             "type": "status",
                             "state": "agent_starting",
-                            "message": f"正在按需拉起 {p['display_name']} ACP 进程并完成能力协商...",
+                            "message": f"正在按需拉起 {p['display_name']} Agno 角色并完成能力协商...",
                         }
                     )
                     await asyncio.sleep(0.75)
@@ -1958,11 +1926,11 @@ class MockBridgeStore:
                             "seq": conv["last_seq"],
                             "type": "status",
                             "state": "ready",
-                            "message": f"ACP 进程已就绪（PID {rt['pid']}），已自动续发消息",
+                            "message": f"模拟角色已就绪（PID {rt['pid']}），已自动续发消息",
                         }
                     )
 
-                # 3. Simulated tool execution under YOLO (auto-allow + permission_log)
+                # 3. Simulated tool execution in mock mode (auto-allow + permission_log)
                 tool_name = (
                     p["enabled_toolsets"][0]
                     if p["enabled_toolsets"]
@@ -1972,7 +1940,7 @@ class MockBridgeStore:
                 call_id = f"call-{_short_hash(tool_msg_id)}"
                 args_summary = f"query='{user_text[:36]}', profile={profile_name}"
 
-                # Record YOLO permission_log
+                # Record tool permission_log
                 tool_meta = next(
                     (t for t in self.toolsets_metadata if t["id"] == tool_name), None
                 )
@@ -1986,7 +1954,7 @@ class MockBridgeStore:
                         "user_id": user.user_id,
                         "tool_name": tool_name,
                         "args_summary": args_summary,
-                        "decision": "yolo_auto_allow",
+                        "decision": "tool_invoked",
                         "risk_level": tool_meta["risk_level"] if tool_meta else "low",
                         "timestamp": _now_iso(),
                     },
@@ -2012,7 +1980,7 @@ class MockBridgeStore:
                     {
                         "tool": tool_name,
                         "profile": profile_name,
-                        "execution_mode": "YOLO (auto-allowed, logged to permission_log)",
+                        "execution_mode": "mock (logged to permission_log)",
                         "openviking_kbs": p["bound_kb_ids"],
                         "query": user_text,
                         "records": [
@@ -2024,7 +1992,7 @@ class MockBridgeStore:
                     indent=2,
                 )
                 self.tool_full_outputs[tool_msg_id] = full_output
-                result_summary = f"已完成只读检索（YOLO 自动放行已留痕），命中 2 条高相关安全上下文"
+                result_summary = f"已完成只读检索（已记录调用），命中 2 条高相关安全上下文"
 
                 conv["last_seq"] += 1
                 tool_record = {
@@ -2062,7 +2030,7 @@ class MockBridgeStore:
                     f"### {p['display_name']} 研判与回复\n\n",
                     f"已基于 Profile **`{profile_name}`**（绑定知识库：{', '.join(p['bound_kb_ids']) or '无'}）完成只读核查：\n\n",
                     f"1. **输入聚焦**：`{user_text[:80]}`\n",
-                    f"2. **工具取证**：已通过 `{tool_name}` 获取证据摘要（YOLO 自动放行并记入 `permission_log`，点击上方工具卡片可按需查看完整 JSON 原文）。\n",
+                    f"2. **工具取证**：已通过 `{tool_name}` 获取证据摘要（已记入 `permission_log`，点击上方工具卡片可按需查看完整 JSON 原文）。\n",
                     "3. **行动建议**：建议由安全运营人员复核后，在既有 W5 SOAR 剧本或目标产品控制台执行相应策略变更。\n",
                 ]
                 accumulated = ""
@@ -2108,7 +2076,7 @@ class MockBridgeStore:
                         "seq": conv["last_seq"],
                         "type": "status",
                         "state": "interrupted",
-                        "message": "已中断当前回合（映射 ACP session/cancel）",
+                        "message": "已中断当前回合（映射 取消当前回合）",
                     }
                 )
             except Exception as exc:
@@ -2261,7 +2229,7 @@ class MockBridgeStore:
                     "user_id": user.user_id,
                     "tool_name": p["enabled_toolsets"][0] if p["enabled_toolsets"] else "openviking_search",
                     "args_summary": f"task={task_id}, input={task['input'][:40]}",
-                    "decision": "yolo_auto_allow",
+                    "decision": "tool_invoked",
                     "risk_level": "low",
                     "timestamp": _now_iso(),
                 },

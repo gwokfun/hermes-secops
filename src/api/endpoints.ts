@@ -297,7 +297,7 @@ export const platformApi = {
     payload: {
       name: string;
       category: string;
-      transport: 'http' | 'stdio';
+      transport: 'http' | 'sse';
       target: string;
       secret?: string;
       tools: string[];
@@ -430,7 +430,7 @@ export const platformApi = {
     apiRequest<{
       max_processes: number;
       idle_timeout_min: number;
-      hermes_version: string;
+      runtime_version: string;
       openviking?: OpenVikingHealthInfo;
       items: RuntimeProcessItem[];
     }>('/api/v1/runtime/processes'),

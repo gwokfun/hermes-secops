@@ -27,7 +27,7 @@ from backend.remote_bridge import (
 )
 
 app = FastAPI(
-    title="Hermes SecOps Platform Backend (v1.2)",
+    title="SecOps Platform Backend (v1.2)",
     version="1.2.0",
     description="Ultra-thin FastAPI platform backend supporting BRIDGE_MODE=mock|remote & AUTH_MODE=dev|platform",
 )
@@ -1034,13 +1034,13 @@ async def apply_provider(
     )
 
 
-# ==================== 7. Single-Shot Runs & Tasks (Official ACP SDK) ====================
+# ==================== 7. Single-Shot Runs & Tasks (Agno) ====================
 
 
 def _mock_task_to_run(task: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "run_id": task["task_id"],
-        "runtime_protocol": "acp-sdk",
+        "runtime_protocol": "agno",
         **task,
     }
 
@@ -1219,7 +1219,7 @@ async def list_runtime_processes(
     return {
         "max_processes": mock_bridge.max_processes,
         "idle_timeout_min": mock_bridge.idle_timeout_min,
-        "hermes_version": settings.hermes_locked_version,
+        "runtime_version": "Agno 3.3.3",
         "openviking": {
             "mode": "mock",
             "status": "mock",

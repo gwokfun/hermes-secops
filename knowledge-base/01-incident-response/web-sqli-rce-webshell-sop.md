@@ -3,7 +3,6 @@ id: soc-web-sqli-rce-webshell
 title: Web 攻击（SQL 注入 / RCE / WebShell）标准研判与处置 SOP
 direction: 01-incident-response
 kb_id: kb-soc-runbooks
-wiki_path: runbooks/web-sqli-rce-webshell-sop.md
 version: "1.0"
 tags:
   - web-security

@@ -3,7 +3,6 @@ id: ops-edr-isolation-and-process-triage
 title: EDR 告警字段解析、进程链研判与主机隔离操作指南
 direction: 02-security-products
 kb_id: kb-sec-products
-wiki_path: runbooks/edr-isolation-and-process-triage-guide.md
 version: "1.0"
 tags:
   - edr

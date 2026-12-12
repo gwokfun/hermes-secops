@@ -84,9 +84,9 @@ function handleOpenTargetFromSchedule(targetType: 'single' | 'swarm' | 'playbook
       <div class="hidden md:block text-[11.5px] text-slate-400 truncate">
         {{
           activeTab === 'single'
-            ? '单智能体 ACP 执行 · 支持变量模板与同步 API（并发 3 / 600s）'
+            ? '单智能体 Agno 执行 · 支持变量模板与同步 API（并发 3 / 600s）'
             : activeTab === 'swarm'
-              ? '多智能体 Kanban 协作 · 支持变量模板与同步 API（并发 3 / 1800s）'
+              ? '多智能体协作 · 支持变量模板与同步 API（并发 3 / 1800s）'
               : '周期性定时调度 · 基于单次或协作任务（仅控制台）'
         }}
       </div>

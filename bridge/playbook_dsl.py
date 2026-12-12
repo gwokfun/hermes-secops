@@ -166,8 +166,8 @@ NODE_CATALOG: List[Dict[str, Any]] = [
     {
         "type": "agent_single",
         "category": "agent",
-        "label": "单智能体研判 (Hermes)",
-        "description": "调用指定 Hermes Profile 智能体执行多轮工具调用研判，并输出结构化 JSON 结论。",
+        "label": "单智能体研判 (Agno)",
+        "description": "调用指定 Agno Profile 智能体执行多轮工具调用研判，并输出结构化 JSON 结论。",
         "default_config": {
             "agent": "incident-triage",
             "prompt": "请研判告警 {{variables.alert_title}}（源 IP: {{variables.src_ip}}），给出处置建议与置信度。",

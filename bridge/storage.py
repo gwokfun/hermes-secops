@@ -6,7 +6,7 @@ Bridge persistent storage layer (v1.2):
    snapshots (`git commit`) and one-click rollback (`git checkout <sha> -- .`)
 3. Real SQLite database (`BRIDGE_DATA_DIR/bridge.db`) with parameterized queries for
    conversations, monotonic-seq messages, tool full outputs, idempotent single-shot tasks,
-   YOLO permission_log, mgmt_audit, OpenViking shared skills/KBs/memories, and providers.
+   tool permission_log, mgmt_audit, OpenViking shared skills/KBs/memories, and providers.
 """
 
 import copy
@@ -17,7 +17,6 @@ import re
 import shutil
 import sqlite3
 import subprocess
-import sys
 import time
 import uuid
 from datetime import datetime
@@ -26,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from backend.errors import ErrorCode, raise_api_error
 from bridge.config import bridge_settings
+from bridge.mcp_gateway import TOOL_NAME_RE
 from bridge.profile_distribution import (
     build_baseline_revisions,
     build_upstream_package_from_dir,
@@ -42,47 +42,6 @@ from bridge.task_templates import (
 )
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
-
-_ALWAYS_DISABLED_HERMES_TOOLS = (
-    "file",
-    "browser",
-    "cronjob",
-    "delegation",
-    "computer_use",
-    "memory",
-    "todo",
-    "tts",
-    "image_gen",
-)
-
-
-def build_hermes_acp_toolset_config(
-    enabled_toolsets: Optional[List[str]],
-) -> Tuple[List[str], List[str]]:
-    """
-    Map platform Profile `enabled_toolsets` to real Hermes ACP config:
-    - `platform_toolsets.acp`: toolsets Hermes ACP (`acp_adapter/session.py`) actually reads.
-    - `agent.disabled_toolsets`: defense-in-depth denylist using exact Hermes toolset names.
-      Hermes's `file` toolset bundles `write_file`/`patch` inseparably, so it stays disabled;
-      read-only document access is served exclusively via the scoped `openviking_kb` MCP
-      attached through `session/new` `mcpServers` (`mcp-openviking_kb`).
-    """
-    granted = {str(t).strip() for t in (enabled_toolsets or []) if str(t).strip()}
-    acp_toolsets: List[str] = []
-    if "web_search" in granted:
-        acp_toolsets.append("search")
-    if "terminal" in granted:
-        acp_toolsets.append("terminal")
-    if "execute_code" in granted:
-        acp_toolsets.append("code_execution")
-
-    disabled: List[str] = list(_ALWAYS_DISABLED_HERMES_TOOLS)
-    if "terminal" not in granted:
-        disabled.append("terminal")
-    if "execute_code" not in granted:
-        disabled.append("code_execution")
-    return acp_toolsets, disabled
-
 
 def _now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -109,9 +68,6 @@ class BridgeStorage:
         self.profiles_dir = bridge_settings.profiles_dir
         self.openviking_dir = bridge_settings.openviking_dir
         self.db_path = bridge_settings.db_path
-        self.hermes_native_home = (
-            bridge_settings.hermes_native_home or (Path.home() / ".hermes").resolve()
-        )
         self.profiles_catalog_dir = bridge_settings.profiles_catalog_dir
 
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -125,7 +81,7 @@ class BridgeStorage:
         self._seed_playbooks_if_missing()
         self._ensure_catalog_lineage_for_seeds()
         self._sync_deployment_provider_env()
-        self._ensure_eager_mcp_config()
+        self._ensure_profile_defaults()
 
     # ==================== SQLite Connection ====================
 
@@ -146,7 +102,7 @@ class BridgeStorage:
                     source_type TEXT NOT NULL DEFAULT 'manual',
                     source_id TEXT,
                     archived INTEGER NOT NULL DEFAULT 0,
-                    acp_session_id TEXT,
+                    runtime_session_id TEXT,
                     created_at TEXT NOT NULL,
                     last_active_at TEXT NOT NULL,
                     last_seq INTEGER NOT NULL DEFAULT 0
@@ -374,6 +330,8 @@ class BridgeStorage:
                     ON playbook_approvals (status, created_at DESC);
                 """
             )
+            if "runtime_session_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(conversations)")}:
+                conn.execute("ALTER TABLE conversations ADD COLUMN runtime_session_id TEXT")
             existing_task_cols = {
                 str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)").fetchall()
             }
@@ -507,70 +465,12 @@ class BridgeStorage:
 
     # ==================== Native Binding Registry & Profile Filesystem Layout ====================
 
-    def get_native_bindings(self) -> Dict[str, Dict[str, Any]]:
-        raw = self._get_kv("native_profile_bindings", {})
-        return raw if isinstance(raw, dict) else {}
-
-    def _is_allowed_native_dir(self, candidate: Path) -> bool:
-        try:
-            resolved = candidate.resolve()
-        except Exception:
-            return False
-        native_home = self.hermes_native_home.resolve()
-        native_profiles = (native_home / "profiles").resolve()
-        managed_root = self.profiles_dir.resolve()
-        if resolved == native_home:
-            return True
-        if str(resolved).startswith(str(native_profiles) + os.sep):
-            return True
-        if str(resolved).startswith(str(managed_root) + os.sep):
-            return True
-        return False
-
-    def set_native_binding(
-        self,
-        slug: str,
-        native_dir: Path,
-        source_scope: str,
-        *,
-        direct_reference: bool = True,
-    ) -> Dict[str, Any]:
-        clean = validate_slug(slug, "Profile")
-        resolved = native_dir.resolve()
-        if not self._is_allowed_native_dir(resolved):
-            raise_api_error(400, ErrorCode.BAD_REQUEST, f"原生目录不在允许的白名单根路径内 [{clean}]")
-        bindings = self.get_native_bindings()
-        entry = {
-            "name": clean,
-            "native_dir": str(resolved),
-            "source_scope": source_scope,
-            "direct_reference": bool(direct_reference),
-            "bound_at": _now_iso(),
-        }
-        bindings[clean] = entry
-        self._set_kv("native_profile_bindings", bindings)
-        return entry
-
-    def remove_native_binding(self, slug: str) -> Optional[Dict[str, Any]]:
-        clean = validate_slug(slug, "Profile")
-        bindings = self.get_native_bindings()
-        removed = bindings.pop(clean, None)
-        if removed is not None:
-            self._set_kv("native_profile_bindings", bindings)
-        return removed
-
-    def is_direct_reference_profile(self, slug: str) -> bool:
-        b = self.get_native_bindings().get(slug)
-        return bool(b and b.get("direct_reference"))
-
     def profile_dir(self, name: str) -> Path:
         slug = validate_slug(name, "Profile")
-        binding = self.get_native_bindings().get(slug)
-        if binding and binding.get("native_dir"):
-            candidate = Path(str(binding["native_dir"])).resolve()
-            if self._is_allowed_native_dir(candidate):
-                return candidate
-        return self.profiles_dir / slug
+        path = self.profiles_dir / slug
+        if path.is_symlink():
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "Profile 目录不能是软链接")
+        return path
 
     def _write_profile_files(self, p: Dict[str, Any]) -> None:
         slug = validate_slug(p["name"], "Profile")
@@ -594,178 +494,16 @@ class BridgeStorage:
             encoding="utf-8",
         )
 
-        # Write real Hermes-compatible config.yaml so both `hermes --yolo acp` and
-        # native Kanban Gateway (`platform=cli`) enforce Profile toolsets, MCPs, and single dispatch
         providers = self.list_providers()
         prov = next((x for x in providers if x["id"] == p.get("provider_id")), None)
         env_base_url = os.getenv("OPENAI_BASE_URL", "").strip()
-        env_model = os.getenv("OPENAI_MODEL", "").strip()
         base_url = (prov or {}).get("base_url") or env_base_url or "http://127.0.0.1:18999/v1"
-        model_name = p.get("model") or env_model or "qwen3-72b-secops"
-
-        enabled_list = p.get("enabled_toolsets") or []
-        acp_toolsets, disabled_toolsets = build_hermes_acp_toolset_config(enabled_list)
-        if acp_toolsets:
-            acp_block = "  acp:\n" + "".join(f"    - {t}\n" for t in acp_toolsets)
-        else:
-            acp_block = "  acp: []\n"
-
-        # Build MCP servers config for native Gateway Kanban workers (secrets stay in 0600 .env via ${VAR})
-        cli_toolsets = list(acp_toolsets)
-        mcp_yaml_lines: List[str] = []
-        env_secret_updates: Dict[str, str] = {}
-
-        if "openviking_search" in enabled_list:
-            mcp_script = str(Path(__file__).resolve().parent / "openviking_mcp.py")
-            bound_ids = ",".join(str(x) for x in (p.get("bound_kb_ids") or []))
-            cli_toolsets.append("mcp-openviking_kb")
-            mcp_yaml_lines.extend(
-                [
-                    "  openviking_kb:",
-                    f"    command: {json.dumps(sys.executable)}",
-                    f"    args: [{json.dumps('-u')}, {json.dumps(mcp_script)}]",
-                    "    env:",
-                    f"      PROFILE_NAME: {json.dumps(slug)}",
-                    f"      BOUND_KB_IDS: {json.dumps(bound_ids)}",
-                    f"      BRIDGE_DATA_DIR: {json.dumps(str(bridge_settings.data_dir))}",
-                    f"      OPENVIKING_URL: {json.dumps(bridge_settings.openviking_url)}",
-                    f"      OPENVIKING_AUTH_MODE: {json.dumps(bridge_settings.openviking_auth_mode)}",
-                    f"      OPENVIKING_ACCOUNT: {json.dumps(bridge_settings.openviking_account)}",
-                    f"      OPENVIKING_STRICT_REMOTE: {json.dumps('true' if bridge_settings.openviking_strict_remote else 'false')}",
-                ]
-            )
-            if bridge_settings.openviking_auth_mode == "trusted":
-                if bridge_settings.openviking_api_key and bridge_settings.openviking_key_file:
-                    mcp_yaml_lines.append(
-                        f"      OPENVIKING_KEY_FILE: {json.dumps(bridge_settings.openviking_key_file)}"
-                    )
-            elif bridge_settings.openviking_api_key:
-                env_secret_updates["OPENVIKING_API_KEY"] = bridge_settings.openviking_api_key
-                mcp_yaml_lines.append('      OPENVIKING_API_KEY: "${OPENVIKING_API_KEY}"')
-
-        gateway_tools = [str(x).strip() for x in (p.get("gateway_tools") or []) if str(x).strip()]
-        if gateway_tools and bridge_settings.mcp_gateway_url:
-            gw_script = str(Path(__file__).resolve().parent / "mcp_gateway_mcp.py")
-            cli_toolsets.append("mcp-secops_gateway")
-            mcp_yaml_lines.extend(
-                [
-                    "  secops_gateway:",
-                    f"    command: {json.dumps(sys.executable)}",
-                    f"    args: [{json.dumps('-u')}, {json.dumps(gw_script)}]",
-                    "    env:",
-                    f"      PROFILE_NAME: {json.dumps(slug)}",
-                    f"      ALLOWED_GATEWAY_TOOLS: {json.dumps(json.dumps(gateway_tools, ensure_ascii=False))}",
-                    f"      BRIDGE_DATA_DIR: {json.dumps(str(bridge_settings.data_dir))}",
-                    f"      MCP_GATEWAY_URL: {json.dumps(bridge_settings.mcp_gateway_url)}",
-                    f"      MCP_GATEWAY_TIMEOUT_SEC: {json.dumps(str(bridge_settings.mcp_gateway_timeout_sec))}",
-                ]
-            )
-            if bridge_settings.mcp_gateway_token and bridge_settings.mcp_gateway_key_file:
-                mcp_yaml_lines.append(
-                    f"      MCP_GATEWAY_KEY_FILE: {json.dumps(bridge_settings.mcp_gateway_key_file)}"
-                )
-
-        existing_env = self.read_profile_env(slug) if (pdir / ".env").exists() else {}
-        for srv in p.get("mcp_servers") or []:
-            if srv.get("status") == "error":
-                continue
-            transport = str(srv.get("transport") or "").lower()
-            target = str(srv.get("target") or "").strip()
-            if transport not in ("http", "sse") or not target.startswith(("http://", "https://")):
-                continue
-            mcp_id = str(srv.get("id") or srv.get("name") or "ext_mcp")
-            safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", mcp_id).strip("_") or "ext_mcp"
-            env_key = f"MCP_{re.sub(r'[^A-Z0-9]', '_', mcp_id.upper())}_SECRET"
-            cli_toolsets.append(f"mcp-{safe_name}")
-            mcp_yaml_lines.append(f"  {safe_name}:")
-            mcp_yaml_lines.append(f"    url: {json.dumps(target)}")
-            if existing_env.get(env_key):
-                mcp_yaml_lines.append("    headers:")
-                mcp_yaml_lines.append(f'      Authorization: "Bearer ${{{env_key}}}"')
-
-        if cli_toolsets:
-            cli_block = "  cli:\n" + "".join(f"    - {t}\n" for t in cli_toolsets)
-        else:
-            cli_block = "  cli: []\n"
-        disabled_block = "".join(f"    - {t}\n" for t in disabled_toolsets)
-        mcp_block = ("mcp_servers:\n" + "\n".join(mcp_yaml_lines) + "\n") if mcp_yaml_lines else ""
-
-        config_yaml = (
-            "model:\n"
-            "  provider: custom\n"
-            f"  default: {model_name}\n"
-            f"  base_url: {base_url}\n"
-            "platform_toolsets:\n"
-            f"{acp_block}"
-            f"{cli_block}"
-            "agent:\n"
-            "  disabled_toolsets:\n"
-            f"{disabled_block}"
-            "kanban:\n"
-            "  dispatch_in_gateway: false\n"
-            "  max_in_progress: 2\n"
-            "  max_in_progress_per_profile: 1\n"
-            f"{mcp_block}"
-            "tools:\n"
-            "  tool_search:\n"
-            "    enabled: off\n"
-            "approvals:\n"
-            "  mode: off\n"
-        )
-        (pdir / "config.yaml").write_text(config_yaml, encoding="utf-8")
-
         env_path = pdir / ".env"
         if not env_path.exists():
             default_key = os.getenv("OPENAI_API_KEY", "sk-stage2-local-dummy")
             lines = [f"OPENAI_API_KEY={default_key}", f"OPENAI_BASE_URL={base_url}"]
-            for ek, ev in env_secret_updates.items():
-                lines.append(f"{ek}={ev}")
             env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
             os.chmod(env_path, 0o600)
-        elif env_secret_updates:
-            self.write_profile_env_secret(slug, env_secret_updates)
-
-        self._ensure_swarm_builtin_skills(pdir)
-
-    def _ensure_swarm_builtin_skills(self, pdir: Path) -> bool:
-        """
-        Hermes v0.23.1 `kanban swarm create` preloads `requesting-code-review` on Verifier cards
-        and `humanizer` on Synthesizer cards. Ensure every Profile has SecOps-tailored SKILL.md
-        files so native Kanban Swarm workers never fail with `kanban_skills_unavailable`.
-        """
-        skills_root = pdir / "skills"
-        skills_root.mkdir(parents=True, exist_ok=True)
-        builtin_skills = {
-            "requesting-code-review": (
-                "---\n"
-                "name: requesting-code-review\n"
-                "description: SecOps Swarm Verifier cross-check gate for worker evidence and criteria.\n"
-                "---\n\n"
-                "# SecOps Swarm Verifier Gate\n\n"
-                "Review every worker handoff and blackboard update against the mission criteria.\n"
-                "Confirm evidence references are grounded and call `kanban_complete` with "
-                "`metadata={\"gate\": \"pass\"}` when ready for synthesis.\n"
-            ),
-            "humanizer": (
-                "---\n"
-                "name: humanizer\n"
-                "description: SecOps Swarm Synthesizer structured verdict and evidence report formatter.\n"
-                "---\n\n"
-                "# SecOps Swarm Synthesizer Formatter\n\n"
-                "Synthesize verified worker findings into clear, concise, evidence-backed JSON matching "
-                "the mission criteria schema (verdict, summary, criteria_results, unresolved_items, evidence_refs).\n"
-            ),
-        }
-        created_any = False
-        for sname, body in builtin_skills.items():
-            sdir = skills_root / sname
-            sfile = sdir / "SKILL.md"
-            if not sfile.exists():
-                sdir.mkdir(parents=True, exist_ok=True)
-                sfile.write_text(body, encoding="utf-8")
-                created_any = True
-        return created_any
-
     def _sync_deployment_provider_env(self) -> None:
         """
         Sync deployment-injected OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL into the default
@@ -820,8 +558,8 @@ class BridgeStorage:
                 summary="同步部署环境变量中的模型提供商端点与默认模型配置",
             )
 
-    def _ensure_eager_mcp_config(self) -> None:
-        """Ensure pre-existing profile config.yaml files enforce platform_toolsets.acp & eager MCP tools."""
+    def _ensure_profile_defaults(self) -> None:
+        """Backfill missing seed grants and keep service secrets outside profile files."""
         if not self.profiles_dir.exists():
             return
         updated = False
@@ -844,7 +582,7 @@ class BridgeStorage:
             "biz-consult": [],
         }
         for child in self.profiles_dir.iterdir():
-            if not child.is_dir() or child.name.startswith("."):
+            if not child.is_dir() or child.is_symlink() or child.name.startswith("."):
                 continue
             meta_file = child / "profile_meta.json"
             needs_gw_backfill = False
@@ -855,59 +593,12 @@ class BridgeStorage:
                         needs_gw_backfill = True
                 except Exception:
                     pass
-            cfg_file = child / "config.yaml"
-            if cfg_file.exists():
-                text = cfg_file.read_text(encoding="utf-8", errors="ignore")
-                expected_key_file_line = (
-                    f"OPENVIKING_KEY_FILE: {json.dumps(bridge_settings.openviking_key_file)}"
-                    if (
-                        bridge_settings.openviking_auth_mode == "trusted"
-                        and bridge_settings.openviking_api_key
-                        and bridge_settings.openviking_key_file
-                    )
-                    else ""
-                )
-                needs_ov_migration = "openviking_kb:" in text and (
-                    f'OPENVIKING_AUTH_MODE: "{bridge_settings.openviking_auth_mode}"' not in text
-                    or (
-                        bridge_settings.openviking_auth_mode == "trusted"
-                        and (
-                            "OPENVIKING_API_KEY" in text
-                            or (bool(expected_key_file_line) and expected_key_file_line not in text)
-                            or (not expected_key_file_line and "OPENVIKING_KEY_FILE:" in text)
-                        )
-                    )
-                )
-                needs_gw_config_sync = False
-                if bridge_settings.mcp_gateway_url:
-                    cfg_probe = self._read_profile_files(child.name)
-                    if cfg_probe:
-                        probe_gw_tools = (
-                            seed_gateway_defaults[child.name]
-                            if needs_gw_backfill
-                            else cfg_probe.get("gateway_tools") or []
-                        )
-                        if probe_gw_tools and "secops_gateway:" not in text:
-                            needs_gw_config_sync = True
-                        elif "secops_gateway:" in text and "MCP_GATEWAY_TOKEN:" in text:
-                            needs_gw_config_sync = True
-                if (
-                    "tool_search:" not in text
-                    or "platform_toolsets:" not in text
-                    or "disabled_toolsets:" not in text
-                    or "  cli:" not in text
-                    or "dispatch_in_gateway: false" not in text
-                    or "- write_file" in text
-                    or needs_ov_migration
-                    or needs_gw_backfill
-                    or needs_gw_config_sync
-                ):
-                    cfg = self._read_profile_files(child.name)
-                    if cfg:
-                        if needs_gw_backfill:
-                            cfg["gateway_tools"] = list(seed_gateway_defaults[child.name])
-                        self._write_profile_files(cfg)
-                        updated = True
+            if needs_gw_backfill:
+                cfg = self._read_profile_files(child.name)
+                if cfg:
+                    cfg["gateway_tools"] = list(seed_gateway_defaults[child.name])
+                    self._write_profile_files(cfg)
+                    updated = True
             env_file = child / ".env"
             if env_file.exists():
                 env_lines = env_file.read_text(encoding="utf-8", errors="ignore").splitlines()
@@ -925,14 +616,12 @@ class BridgeStorage:
                 if len(cleaned) != len(env_lines):
                     env_file.write_text("\n".join(cleaned) + ("\n" if cleaned else ""), encoding="utf-8")
                     os.chmod(env_file, 0o600)
-            if self._ensure_swarm_builtin_skills(child):
-                updated = True
         if updated:
             self.commit_snapshot(
                 operator="system-migration",
                 profile="*",
-                endpoint="startup/acp-toolsets-migration",
-                summary="升级 Profile config.yaml（同步 platform_toolsets.cli、dispatch_in_gateway=false 与 OpenViking trusted 隔离配置）",
+                endpoint="startup/profile-defaults",
+                summary="补齐默认角色授权并清理服务级凭据",
             )
 
     def _ensure_catalog_lineage_for_seeds(self) -> None:
@@ -978,29 +667,6 @@ class BridgeStorage:
             pkg = load_catalog_distribution(self.profiles_catalog_dir, cslug)
             if pkg:
                 return pkg
-        elif src_id == "hermes_default:default":
-            nh = self.hermes_native_home.resolve()
-            if self._is_native_hermes_profile_dir(nh):
-                return build_upstream_package_from_dir(
-                    nh,
-                    name="default",
-                    source_id="hermes_default:default",
-                    source_scope="hermes_home_default",
-                    cfg=self._read_profile_files("default"),
-                )
-        elif src_id.startswith("hermes_profile:"):
-            nslug = src_id.split(":", 1)[1]
-            if SLUG_RE.match(nslug):
-                pdir = (self.hermes_native_home / "profiles" / nslug).resolve()
-                if self._is_allowed_native_dir(pdir) and self._is_native_hermes_profile_dir(pdir):
-                    return build_upstream_package_from_dir(
-                        pdir,
-                        name=nslug,
-                        source_id=src_id,
-                        source_scope="hermes_home_profiles",
-                        cfg=self._read_profile_files(nslug),
-                    )
-
         # 2. Fallback by upstream_ref slug: static Distribution catalog first, then live profile
         if ref and SLUG_RE.match(ref):
             pkg = load_catalog_distribution(self.profiles_catalog_dir, ref)
@@ -1021,7 +687,7 @@ class BridgeStorage:
     def compute_profile_upstream_status(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
         """Compute lightweight upstream drift status attached to profile summaries."""
         lineage_mode = str(cfg.get("lineage_mode") or "standalone")
-        direct_ref = self.is_direct_reference_profile(cfg["name"])
+        direct_ref = bool(cfg.get("direct_reference"))
         synced_ver = str((cfg.get("synced_revisions") or {}).get("version") or "")
         ignored_ver = str(cfg.get("ignored_upstream_version") or "")
         base_status = {
@@ -1064,8 +730,12 @@ class BridgeStorage:
         meta["agents_md"] = agents_md
         meta["soul_md"] = soul_md
         meta["mcp_servers"] = mcp_servers
-        meta.setdefault("gateway_tools", [])
-        meta["direct_reference"] = self.is_direct_reference_profile(slug)
+        meta["gateway_tools"] = [t for t in meta.get("gateway_tools") or [] if TOOL_NAME_RE.fullmatch(t)]
+        meta["profile_skills"] = [
+            "secops-core-structured-output" if s.endswith("-core-structured-output") else s
+            for s in meta.get("profile_skills") or []
+        ]
+        meta["direct_reference"] = bool(meta.get("direct_reference"))
         meta.setdefault("lineage_mode", "standalone")
         return meta
 
@@ -1074,20 +744,12 @@ class BridgeStorage:
         seen: set[str] = set()
         if self.profiles_dir.exists():
             for child in sorted(self.profiles_dir.iterdir()):
-                if child.is_dir() and not child.name.startswith("."):
+                if child.is_dir() and not child.is_symlink() and not child.name.startswith("."):
                     cfg = self._read_profile_files(child.name)
                     if cfg:
                         cfg["upstream_status"] = self.compute_profile_upstream_status(cfg)
                         items.append(cfg)
                         seen.add(cfg["name"])
-        for slug in sorted(self.get_native_bindings().keys()):
-            if slug in seen:
-                continue
-            cfg = self._read_profile_files(slug)
-            if cfg:
-                cfg["upstream_status"] = self.compute_profile_upstream_status(cfg)
-                items.append(cfg)
-                seen.add(cfg["name"])
         # Keep finalized 3 profiles in canonical order first
         order = {"incident-triage": 0, "sec-product-ops": 1, "biz-consult": 2}
         items.sort(key=lambda x: (order.get(x["name"], 99), x["name"]))
@@ -1108,70 +770,16 @@ class BridgeStorage:
             "OPENVIKING_API_KEY",
             "BRIDGE_SERVICE_TOKEN",
             "PLATFORM_GATEWAY_SECRET",
-            "HERMES_DASHBOARD_SESSION_TOKEN",
             "MCP_GATEWAY_TOKEN",
         }
     )
 
     @staticmethod
-    def _is_native_hermes_profile_dir(pdir: Path) -> bool:
+    def _is_profile_dir(pdir: Path) -> bool:
         if not pdir.is_dir():
             return False
-        markers = ("config.yaml", "AGENTS.md", "SOUL.md", "skills", "distribution.yaml")
+        markers = ("AGENTS.md", "SOUL.md", "skills", "distribution.yaml")
         return any((pdir / m).exists() for m in markers)
-
-    @staticmethod
-    def _parse_native_config_yaml(cfg_path: Path) -> Dict[str, Any]:
-        """Parse non-secret declarative hints (model, platform_toolsets) from config.yaml safely."""
-        parsed: Dict[str, Any] = {"model": None, "enabled_toolsets": []}
-        if not cfg_path.is_file():
-            return parsed
-        try:
-            lines = cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-        except Exception:
-            return parsed
-
-        section = ""
-        subsection = ""
-        raw_tool_tokens: List[str] = []
-        for raw in lines[:400]:
-            stripped = raw.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            indent = len(raw) - len(raw.lstrip(" "))
-            if indent == 0 and ":" in stripped:
-                section = stripped.split(":", 1)[0].strip()
-                subsection = ""
-                continue
-            if indent == 2 and ":" in stripped and not stripped.startswith("-"):
-                key, val = stripped.split(":", 1)
-                key = key.strip()
-                val = val.strip().strip('"').strip("'")
-                subsection = key
-                if section == "model" and key == "default" and val:
-                    parsed["model"] = val
-                continue
-            if section == "platform_toolsets" and subsection in ("acp", "cli") and stripped.startswith("- "):
-                token = stripped[2:].strip().strip('"').strip("'")
-                if token:
-                    raw_tool_tokens.append(token)
-
-        mapped: List[str] = []
-        token_map = {
-            "search": "web_search",
-            "web_search": "web_search",
-            "mcp-openviking_kb": "openviking_search",
-            "openviking_search": "openviking_search",
-            "terminal": "terminal",
-            "code_execution": "execute_code",
-            "execute_code": "execute_code",
-        }
-        for tok in raw_tool_tokens:
-            m = token_map.get(tok)
-            if m and m not in mapped:
-                mapped.append(m)
-        parsed["enabled_toolsets"] = mapped
-        return parsed
 
     def _inspect_native_profile_dir(
         self,
@@ -1187,7 +795,7 @@ class BridgeStorage:
         existing_cfg: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         detected_files: List[str] = []
-        for fname in ("distribution.yaml", "config.yaml", "AGENTS.md", "SOUL.md", "mcp.json"):
+        for fname in ("distribution.yaml", "AGENTS.md", "SOUL.md", "mcp.json"):
             if (pdir / fname).is_file():
                 detected_files.append(fname)
         local_skills: List[str] = []
@@ -1221,25 +829,21 @@ class BridgeStorage:
             )
         )
 
-        yaml_hints = self._parse_native_config_yaml(pdir / "config.yaml")
         default_tools = [t["id"] for t in self.list_toolsets_metadata() if t["is_default"]]
         inferred_tools = (
             list(existing_cfg.get("enabled_toolsets") or [])
             if existing_cfg
-            else (yaml_hints["enabled_toolsets"] or default_tools)
+            else default_tools
         )
         if "openviking_search" not in inferred_tools:
             inferred_tools = ["openviking_search", *inferred_tools]
 
         model_hint = (
             (existing_cfg.get("model") if existing_cfg else None)
-            or yaml_hints["model"]
             or "qwen3-72b-secops"
         )
         scope_desc_map = {
-            "bridge_profiles_dir": "平台运行目录内未纳管的原生 Hermes Profile（直接引用纳管）",
-            "hermes_home_default": "Hermes 运行时默认原生 Profile（直接引用 ~/.hermes 目录，与 CLI 实时共享）",
-            "hermes_home_profiles": "Hermes 原生 Profiles 目录已存在的 Profile（直接引用原生目录，与 CLI 实时共享）",
+            "bridge_profiles_dir": "平台运行目录内未纳管的本地 Profile（直接引用纳管）",
             "platform_profiles": "平台已纳管运行中的智能体 Profile（支持作为母本派生新智能体）",
         }
         mcp_count = len((existing_cfg or {}).get("mcp_servers") or [])
@@ -1252,7 +856,7 @@ class BridgeStorage:
             "display_name": display_name,
             "description": (
                 (existing_cfg.get("description") if existing_cfg else None)
-                or scope_desc_map.get(source_scope, "Hermes 原生 Profile")
+                or scope_desc_map.get(source_scope, "本地 Profile")
             ),
             "version": None,
             "already_managed": already_managed,
@@ -1268,7 +872,7 @@ class BridgeStorage:
                 "display_name": display_name,
                 "description": (
                     (existing_cfg.get("description") if existing_cfg else None)
-                    or f"原生 Hermes Profile [{slug}]"
+                    or f"本地 Profile [{slug}]"
                 ),
                 "tier": (existing_cfg.get("tier") if existing_cfg else None) or "on_demand",
                 "task_concurrency_limit": (
@@ -1284,9 +888,9 @@ class BridgeStorage:
                     (existing_cfg.get("reasoning_effort") if existing_cfg else None) or "Medium"
                 ),
                 "agents_md": agents_md
-                or f"# {display_name} (AGENTS.md)\n\n- 原生 Hermes Profile [{slug}]。\n- 严格遵循安全运营平台只读分析边界。\n",
+                or f"# {display_name} (AGENTS.md)\n\n- 本地 Profile [{slug}]。\n- 严格遵循安全运营平台只读分析边界。\n",
                 "soul_md": soul_md
-                or "# 角色定位 (SOUL.md)\n\n你是安全运营平台纳管的原生 Hermes 智能体。\n",
+                or "# 角色定位 (SOUL.md)\n\n你是安全运营平台纳管的本地 智能体。\n",
                 "enabled_toolsets": inferred_tools,
                 "shared_skills": list((existing_cfg or {}).get("shared_skills") or []),
                 "bound_kb_ids": list((existing_cfg or {}).get("bound_kb_ids") or []),
@@ -1295,9 +899,8 @@ class BridgeStorage:
 
     def list_native_profiles(self) -> Dict[str, Any]:
         """
-        Unified real on-disk native Hermes Profile catalog:
+        Unified real on-disk native 本地 Profile catalog:
         1) Repo Distribution Profiles (profiles_catalog/*)
-        2) Host Native Hermes Profiles (~/.hermes default & ~/.hermes/profiles/*)
         3) Unmanaged directories inside BRIDGE_DATA_DIR/profiles/*
         4) Already-managed platform Profiles (for derivation mother selection)
         """
@@ -1354,54 +957,6 @@ class BridgeStorage:
                 }
             )
 
-        # 2. Host Native Hermes Home (~/.hermes default & ~/.hermes/profiles/*)
-        native_home = self.hermes_native_home
-        if native_home and native_home.is_dir() and native_home.resolve() != self.profiles_dir.resolve():
-            if self._is_native_hermes_profile_dir(native_home):
-                sid = "hermes_default:default"
-                if sid not in seen_ids:
-                    seen_ids.add(sid)
-                    seen_slugs.add("default")
-                    items.append(
-                        self._inspect_native_profile_dir(
-                            native_home,
-                            source_id=sid,
-                            slug="default",
-                            source_scope="hermes_home_default",
-                            display_name="Hermes 默认原生 Profile (default)",
-                            category="宿主机原生",
-                            already_managed="default" in managed_map,
-                            direct_reference_on_adopt=True,
-                            existing_cfg=managed_map.get("default"),
-                        )
-                    )
-            ext_profiles_dir = native_home / "profiles"
-            if ext_profiles_dir.is_dir() and not ext_profiles_dir.is_symlink():
-                for child in sorted(ext_profiles_dir.iterdir()):
-                    if not child.is_dir() or child.is_symlink() or child.name.startswith("."):
-                        continue
-                    slug = child.name.lower()
-                    if not SLUG_RE.match(slug):
-                        continue
-                    if self._is_native_hermes_profile_dir(child):
-                        sid = f"hermes_profile:{slug}"
-                        if sid not in seen_ids:
-                            seen_ids.add(sid)
-                            seen_slugs.add(slug)
-                            items.append(
-                                self._inspect_native_profile_dir(
-                                    child,
-                                    source_id=sid,
-                                    slug=slug,
-                                    source_scope="hermes_home_profiles",
-                                    display_name=f"Hermes 原生 Profile ({slug})",
-                                    category="宿主机原生",
-                                    already_managed=slug in managed_map,
-                                    direct_reference_on_adopt=True,
-                                    existing_cfg=managed_map.get(slug),
-                                )
-                            )
-
         # 3. Unmanaged native directories inside BRIDGE_DATA_DIR/profiles/
         if self.profiles_dir.is_dir():
             for child in sorted(self.profiles_dir.iterdir()):
@@ -1412,7 +967,7 @@ class BridgeStorage:
                     continue
                 if (child / "profile_meta.json").exists():
                     continue
-                if self._is_native_hermes_profile_dir(child):
+                if self._is_profile_dir(child):
                     sid = f"bridge:{slug}"
                     if sid not in seen_ids:
                         seen_ids.add(sid)
@@ -1459,7 +1014,7 @@ class BridgeStorage:
                 1
                 for x in items
                 if x["source_scope"]
-                in ("hermes_home_default", "hermes_home_profiles", "bridge_profiles_dir")
+                == "bridge_profiles_dir"
             ),
             "platform_count": sum(1 for x in items if x["source_scope"] == "platform_profiles"),
             "adoptable_count": sum(1 for x in items if x["can_adopt"]),
@@ -1467,7 +1022,7 @@ class BridgeStorage:
         return {"items": items, "summary": summary}
 
     def resolve_native_or_catalog_source(self, source_ref: str) -> Dict[str, Any]:
-        """Resolve an allowlisted source_ref (`catalog:*`, `hermes_default:default`, `hermes_profile:*`, `bridge:*`, `platform:*`)."""
+        """Resolve an allowlisted catalog, local directory or platform source."""
         raw = (source_ref or "").strip()
         if ":" not in raw:
             raise_api_error(400, ErrorCode.BAD_REQUEST, f"非法原生 Profile 来源标识 [{source_ref}]")
@@ -1487,58 +1042,13 @@ class BridgeStorage:
                 "direct_reference_on_adopt": False,
             }
 
-        native_home = self.hermes_native_home.resolve()
-        if prefix == "hermes_default":
-            if slug != "default":
-                raise_api_error(400, ErrorCode.BAD_REQUEST, "Hermes 默认 Profile 仅支持 default 标识")
-            if not self._is_native_hermes_profile_dir(native_home):
-                raise_api_error(404, ErrorCode.NOT_FOUND, "当前运行环境未检测到 Hermes 内置 default Profile")
-            pkg = build_upstream_package_from_dir(
-                native_home,
-                name="default",
-                source_id="hermes_default:default",
-                source_scope="hermes_home_default",
-                cfg=self._read_profile_files("default"),
-            )
-            return {
-                "source_id": "hermes_default:default",
-                "source_scope": "hermes_home_default",
-                "slug": "default",
-                "dir": native_home,
-                "package": pkg,
-                "direct_reference_on_adopt": True,
-            }
-
-        if prefix == "hermes_profile":
-            base = (native_home / "profiles").resolve()
-            candidate = (base / slug).resolve()
-            if not str(candidate).startswith(str(base) + os.sep) or not candidate.is_dir():
-                raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到原生 Hermes Profile [{slug}]")
-            if not self._is_native_hermes_profile_dir(candidate):
-                raise_api_error(400, ErrorCode.BAD_REQUEST, f"目录 [{slug}] 不包含有效的 Hermes Profile 文件")
-            pkg = build_upstream_package_from_dir(
-                candidate,
-                name=slug,
-                source_id=f"hermes_profile:{slug}",
-                source_scope="hermes_home_profiles",
-                cfg=self._read_profile_files(slug),
-            )
-            return {
-                "source_id": f"hermes_profile:{slug}",
-                "source_scope": "hermes_home_profiles",
-                "slug": slug,
-                "dir": candidate,
-                "package": pkg,
-                "direct_reference_on_adopt": True,
-            }
-
         if prefix == "bridge":
             base = self.profiles_dir.resolve()
             candidate = (base / slug).resolve()
             if not str(candidate).startswith(str(base) + os.sep) or not candidate.is_dir():
                 raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到本地 Profile 目录 [{slug}]")
-            if not self._is_native_hermes_profile_dir(candidate):
-                raise_api_error(400, ErrorCode.BAD_REQUEST, f"目录 [{slug}] 不包含有效的 Hermes Profile 文件")
+            if not self._is_profile_dir(candidate):
+                raise_api_error(400, ErrorCode.BAD_REQUEST, f"目录 [{slug}] 不包含有效的 本地 Profile 文件")
             pkg = build_upstream_package_from_dir(
                 candidate,
                 name=slug,
@@ -1748,7 +1258,7 @@ class BridgeStorage:
                 "category": "高危能力",
                 "risk_level": "high",
                 "is_default": False,
-                "description": "在容器内执行样本解码或日志统计脚本。YOLO 模式下全量留痕，需谨慎授予。",
+                "description": "在容器内执行样本解码或日志统计脚本。此标签不启用本地执行。",
             },
             {
                 "id": "terminal",
@@ -1810,25 +1320,6 @@ class BridgeStorage:
         ]
         self._set_kv("shared_skills", shared_skills)
 
-        machine_skills = [
-            {
-                "name": "hermes-core-structured-output",
-                "title": "Hermes 结构化 JSON 校验器",
-                "source": "hermes-builtin",
-                "category": "运行时内置",
-                "description": "保障单次任务按 output_schema 输出严格 JSON。",
-                "readonly": True,
-            },
-            {
-                "name": "hermes-openviking-context",
-                "title": "OpenViking 原生记忆/检索插件",
-                "source": "hermes-builtin",
-                "category": "运行时内置",
-                "description": "在 ACP 会话初始化阶段自动挂载 Profile 专属 OpenViking URI。",
-                "readonly": True,
-            },
-        ]
-        self._set_kv("machine_skills", machine_skills)
 
         # 3. Knowledge bases
         knowledge_bases = [
@@ -1976,7 +1467,7 @@ class BridgeStorage:
                 "shared_skills": ["siem-alert-triage-sop", "ioc-enrichment-matrix"],
                 "synced_shared_skills": ["siem-alert-triage-sop", "ioc-enrichment-matrix"],
                 "last_skill_sync_at": _now_iso(),
-                "profile_skills": ["hermes-core-structured-output"],
+                "profile_skills": ["secops-core-structured-output"],
                 "bound_kb_ids": ["kb-soc-runbooks"],
                 "gateway_tools": [
                     "siem/search_alerts",
@@ -2021,7 +1512,7 @@ class BridgeStorage:
                 "shared_skills": ["waf-false-positive-check"],
                 "synced_shared_skills": ["waf-false-positive-check"],
                 "last_skill_sync_at": _now_iso(),
-                "profile_skills": ["hermes-core-structured-output"],
+                "profile_skills": ["secops-core-structured-output"],
                 "bound_kb_ids": ["kb-sec-products"],
                 "gateway_tools": [
                     "waf/list_rules",
@@ -2060,7 +1551,7 @@ class BridgeStorage:
                 "shared_skills": ["security-compliance-faq"],
                 "synced_shared_skills": ["security-compliance-faq"],
                 "last_skill_sync_at": _now_iso(),
-                "profile_skills": ["hermes-core-structured-output"],
+                "profile_skills": ["secops-core-structured-output"],
                 "bound_kb_ids": ["kb-biz-compliance"],
                 "gateway_tools": [],
                 "mcp_servers": [],
@@ -2083,7 +1574,7 @@ class BridgeStorage:
             conn.execute(
                 """
                 INSERT OR IGNORE INTO conversations
-                (id, profile, creator_id, title, source_type, source_id, archived, acp_session_id, created_at, last_active_at, last_seq)
+                (id, profile, creator_id, title, source_type, source_id, archived, runtime_session_id, created_at, last_active_at, last_seq)
                 VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, 3)
                 """,
                 (
@@ -2124,7 +1615,7 @@ class BridgeStorage:
                     "openviking_search",
                     "query='prod-app-07 PowerShell 185.220.101.42'",
                     "ok",
-                    "命中 2 条 SOP 与资产上下文（YOLO 自动放行已留痕）",
+                    "命中 2 条 SOP 与资产上下文（已记录调用）",
                     1,
                     now,
                 ),
@@ -2194,7 +1685,7 @@ class BridgeStorage:
         tool_name: str,
         args_summary: str,
         risk_level: str = "low",
-        decision: str = "yolo_auto_allow",
+        decision: str = "tool_invoked",
     ) -> None:
         log_id = f"perm-{_short_hash(target_id + tool_name)}"
         with self._conn() as conn:
@@ -2272,7 +1763,7 @@ class BridgeStorage:
         return self._get_kv("toolsets_metadata", [])
 
     def get_mcp_gateway_catalog(self) -> Dict[str, Any]:
-        return self._get_kv(
+        catalog = self._get_kv(
             "mcp_gateway_catalog",
             {
                 "status": "unconfigured",
@@ -2284,6 +1775,8 @@ class BridgeStorage:
                 "tools": [],
             },
         )
+        catalog["tools"] = [t for t in catalog.get("tools", []) if TOOL_NAME_RE.fullmatch(t.get("name", ""))]
+        return catalog
 
     def save_mcp_gateway_catalog(self, catalog: Dict[str, Any]) -> None:
         self._set_kv("mcp_gateway_catalog", catalog)
@@ -2314,7 +1807,14 @@ class BridgeStorage:
         return self._get_kv("shared_skills", [])
 
     def list_machine_skills(self) -> List[Dict[str, Any]]:
-        return self._get_kv("machine_skills", [])
+        return [
+            {"name": "secops-core-structured-output", "title": "结构化 JSON 校验器",
+             "description": "校验单次任务的 JSON Schema 输出。", "readonly": True,
+             "source": "secops-builtin", "category": "运行时内置"},
+            {"name": "secops-openviking-context", "title": "OpenViking 知识检索",
+             "description": "按角色绑定的知识库检索、概览与读取文档。", "readonly": True,
+             "source": "secops-builtin", "category": "运行时内置"},
+        ]
 
     def upsert_shared_skill(
         self, name: str, payload: Dict[str, Any], operator: str, is_create: bool
@@ -2652,7 +2152,7 @@ class BridgeStorage:
             return [self._row_to_conv(r) for r in rows]
 
     def _row_to_conv(self, row: sqlite3.Row) -> Dict[str, Any]:
-        d = dict(row)
+        d = {k: row[k] for k in ("id", "profile", "creator_id", "title", "source_type", "source_id", "archived", "runtime_session_id", "created_at", "last_active_at", "last_seq")}
         d["archived"] = bool(d["archived"])
         return d
 
@@ -2688,7 +2188,7 @@ class BridgeStorage:
             conn.execute(
                 """
                 INSERT INTO conversations
-                (id, profile, creator_id, title, source_type, source_id, archived, acp_session_id, created_at, last_active_at, last_seq)
+                (id, profile, creator_id, title, source_type, source_id, archived, runtime_session_id, created_at, last_active_at, last_seq)
                 VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)
                 """,
                 (conv_id, cfg["name"], user_id, conv_title, source_type, source_id, now, now, last_seq),
@@ -2715,11 +2215,11 @@ class BridgeStorage:
             conn.execute("UPDATE conversations SET archived = 1 WHERE id = ?", (conv_id,))
         return self.get_conversation_owned(conv_id, user_id, user_role)
 
-    def update_conversation_session(self, conv_id: str, acp_session_id: Optional[str]) -> None:
+    def update_conversation_session(self, conv_id: str, runtime_session_id: Optional[str]) -> None:
         with self._conn() as conn:
             conn.execute(
-                "UPDATE conversations SET acp_session_id = ?, last_active_at = ? WHERE id = ?",
-                (acp_session_id, _now_iso(), conv_id),
+                "UPDATE conversations SET runtime_session_id = ?, last_active_at = ? WHERE id = ?",
+                (runtime_session_id, _now_iso(), conv_id),
             )
 
     def update_conversation_title_if_default(self, conv_id: str, user_text: str) -> None:

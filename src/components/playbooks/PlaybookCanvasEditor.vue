@@ -69,7 +69,7 @@ function categoryMeta(type: PlaybookNodeType | string) {
     };
   }
   return {
-    badge: 'Hermes 智能体',
+    badge: 'Agno 智能体',
     ring: 'border-violet-300 bg-violet-50/90',
     pill: 'bg-violet-100 text-violet-800 border-violet-200',
     dot: 'bg-violet-500',

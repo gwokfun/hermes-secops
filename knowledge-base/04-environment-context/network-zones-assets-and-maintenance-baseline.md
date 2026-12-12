@@ -3,7 +3,6 @@ id: env-network-zones-assets-and-maintenance
 title: 企业网络分区、关键资产与周期性合法作业基线（模板）
 direction: 04-environment-context
 kb_id: kb-soc-runbooks
-wiki_path: entities/network-zones-assets-and-maintenance-baseline.md
 version: "1.0"
 tags:
   - asset-context

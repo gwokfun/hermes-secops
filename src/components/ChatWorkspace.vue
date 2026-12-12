@@ -675,11 +675,11 @@ onUnmounted(() => {
           <button
             type="button"
             class="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11.5px] bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300 border border-amber-200/70 dark:border-amber-800/40 hover:bg-amber-100/70"
-            title="当前为 v1.2 YOLO 模式：无审批拦截，全部工具调用记入 permission_log"
+            title="查看角色的工具调用记录"
             @click="emit('open-audit')"
           >
             <ShieldAlert class="w-3.5 h-3.5" />
-            <span>YOLO 自动放行 · 全量审计</span>
+            <span>工具调用审计</span>
           </button>
 
           <button

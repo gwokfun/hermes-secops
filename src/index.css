@@ -18,7 +18,7 @@
   }
 }
 
-/* Harmonize TinyRobot components with Hermes SecOps surface tokens */
+/* Harmonize TinyRobot components with SecOps surface tokens */
 .secops-tr-history {
   --tr-history-item-hover-bg: rgba(20, 118, 255, 0.06);
   --tr-history-item-selected-bg: rgba(20, 118, 255, 0.1);

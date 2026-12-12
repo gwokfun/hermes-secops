@@ -3,7 +3,6 @@ id: soc-credential-theft-lateral-movement
 title: 凭证窃取、异常登录与横向移动研判 SOP
 direction: 01-incident-response
 kb_id: kb-soc-runbooks
-wiki_path: runbooks/credential-theft-lateral-movement-sop.md
 version: "1.0"
 tags:
   - credential-theft

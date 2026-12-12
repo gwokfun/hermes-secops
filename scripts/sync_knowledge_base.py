@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """
-Hermes SecOps Knowledge Base Import & Incremental Update CLI.
+SecOps Knowledge Base Import & Incremental Update CLI.
 
 Synchronizes versioned SecOps Markdown documents from `knowledge-base/` into:
-  1. `llm-wiki`   : Local single-agent Markdown wiki (`runbooks/`, `entities/`, `cases/`,
-                    managed block in `index.md`, append-only `log.md`, optional SQLite FTS5 refresh)
-  2. `openviking` : Direct OpenViking HTTP API (`/api/v1/fs/mkdir`, `DELETE /api/v1/fs`,
+  1. `openviking` : Direct OpenViking HTTP API (`/api/v1/fs/mkdir`, `DELETE /api/v1/fs`,
                     2-step `/api/v1/resources/temp_upload` + `/api/v1/resources`)
-  3. `platform`   : Hermes SecOps Studio REST API (`/api/v1/knowledge-bases/{kb_id}/documents`),
+  2. `platform`   : SecOps Studio REST API (`/api/v1/knowledge-bases/{kb_id}/documents`),
                     keeping platform KB metadata and embedded/remote OpenViking in sync.
 
 All modes support SHA-256 content diffing (create / update / skip), `--dry-run`,
@@ -21,7 +19,6 @@ import hashlib
 import json
 import os
 import re
-import sqlite3
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -96,7 +93,6 @@ class CorpusDocument:
     title: str
     kb_id: str
     openviking_filename: str
-    wiki_path: str
     tags: List[str]
     raw_content: str
     body_content: str
@@ -158,11 +154,8 @@ def load_corpus(
 
         source_rel = str(entry.get("source") or "").strip()
         ov_filename = str(entry.get("openviking_filename") or Path(source_rel).name).strip()
-        wiki_path = str(entry.get("wiki_path") or f"runbooks/{ov_filename}").strip()
         if not _SAFE_FILENAME_RE.match(ov_filename):
             raise ValueError(f"Invalid openviking_filename for {doc_id}: {ov_filename!r}")
-        if wiki_path.startswith(("/", "\\")) or ".." in Path(wiki_path).parts or not wiki_path.endswith(".md"):
-            raise ValueError(f"Invalid wiki_path for {doc_id}: {wiki_path!r}")
 
         src_file = _safe_resolve_under(root, source_rel)
         if not src_file.is_file():
@@ -181,7 +174,6 @@ def load_corpus(
                 title=str(entry.get("title") or doc_id).strip(),
                 kb_id=kb_id,
                 openviking_filename=ov_filename,
-                wiki_path=wiki_path,
                 tags=[str(t) for t in (entry.get("tags") or [])],
                 raw_content=raw_text,
                 body_content=body_text,
@@ -212,220 +204,7 @@ def _write_state_file(path: Path, state: Dict[str, Any]) -> None:
     tmp.replace(path)
 
 
-# ==================== Target 1: llm-wiki ====================
-
-
-def _extract_title_summary_for_fts(rel_path: str, text: str) -> tuple[str, str]:
-    body = strip_frontmatter(text)
-    title = Path(rel_path).stem
-    summary_lines: List[str] = []
-    for line in body.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        if s.startswith("#") and title == Path(rel_path).stem:
-            title = s.lstrip("#").strip()[:120] or title
-            continue
-        summary_lines.append(s.lstrip("#-* ").strip())
-        if len(" ".join(summary_lines)) >= 180:
-            break
-    return title, " ".join(summary_lines)[:220]
-
-
-def _refresh_single_agent_fts(wiki_root: Path, db_path: Path) -> bool:
-    """Refresh SQLite `wiki_files` & `wiki_fts` tables if the single-agent DB exists."""
-    if not db_path.is_file():
-        return False
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
-    try:
-        tables = {
-            r[0]
-            for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type IN ('table', 'virtual table')"
-            ).fetchall()
-        }
-        if "wiki_files" not in tables:
-            return False
-        has_fts = "wiki_fts" in tables
-        for md in sorted(wiki_root.rglob("*.md")):
-            if md.is_symlink() or not md.is_file():
-                continue
-            resolved = md.resolve()
-            if not resolved.is_relative_to(wiki_root):
-                continue
-            rel = resolved.relative_to(wiki_root).as_posix()
-            parts = rel.split("/")
-            category = parts[0] if len(parts) > 1 else "root"
-            st = resolved.stat()
-            text = resolved.read_text(encoding="utf-8", errors="ignore")
-            title, summary = _extract_title_summary_for_fts(rel, text)
-            conn.execute(
-                """
-                INSERT INTO wiki_files (rel_path, title, category, mtime_ns, size_bytes, summary)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(rel_path) DO UPDATE SET
-                    title = excluded.title,
-                    category = excluded.category,
-                    mtime_ns = excluded.mtime_ns,
-                    size_bytes = excluded.size_bytes,
-                    summary = excluded.summary
-                """,
-                (rel, title, category, st.st_mtime_ns, st.st_size, summary),
-            )
-            if has_fts:
-                conn.execute("DELETE FROM wiki_fts WHERE rel_path = ?", (rel,))
-                conn.execute(
-                    "INSERT INTO wiki_fts (rel_path, title, category, body) VALUES (?, ?, ?, ?)",
-                    (rel, title, category, text[:32000]),
-                )
-        conn.commit()
-        return True
-    finally:
-        conn.close()
-
-
-def _upsert_managed_index_block(index_path: Path, profile: str, docs: List[CorpusDocument]) -> None:
-    grouped: Dict[str, List[CorpusDocument]] = {}
-    for d in docs:
-        cat = d.wiki_path.split("/", 1)[0] if "/" in d.wiki_path else "root"
-        grouped.setdefault(cat, []).append(d)
-
-    block_lines = [
-        INDEX_START_MARKER,
-        "## 安全运营默认知识库（自动同步区）",
-        "",
-    ]
-    cat_titles = {
-        "runbooks": "### 处置剧本与基线 (`runbooks/`)",
-        "entities": "### 环境与资产上下文 (`entities/`)",
-        "cases": "### 技战术与研判准则 (`cases/`)",
-    }
-    for cat in ("runbooks", "entities", "cases", *[c for c in sorted(grouped) if c not in ("runbooks", "entities", "cases")]):
-        items = grouped.get(cat) or []
-        if not items:
-            continue
-        block_lines.append(cat_titles.get(cat, f"### {cat}"))
-        for d in items:
-            block_lines.append(f"- [{d.title}]({d.wiki_path}) (`{d.doc_id}`)")
-        block_lines.append("")
-    block_lines.append(INDEX_END_MARKER)
-    managed_block = "\n".join(block_lines)
-
-    if index_path.is_file():
-        existing = index_path.read_text(encoding="utf-8", errors="ignore")
-    else:
-        existing = (
-            f"# {profile} · Wiki Index\n\n"
-            "- [SCHEMA.md](SCHEMA.md) — Wiki 结构与维护约束\n"
-            "- [log.md](log.md) — 知识变更日志\n\n"
-        )
-
-    pattern = re.compile(
-        re.escape(INDEX_START_MARKER) + r".*?" + re.escape(INDEX_END_MARKER),
-        re.DOTALL,
-    )
-    if pattern.search(existing):
-        updated = pattern.sub(managed_block, existing, count=1)
-    else:
-        sep = "\n\n" if existing and not existing.endswith("\n\n") else ""
-        updated = f"{existing}{sep}{managed_block}\n"
-    index_path.write_text(updated, encoding="utf-8")
-
-
-def sync_to_llm_wiki(
-    bundle: CorpusBundle,
-    wiki_dir: Path,
-    *,
-    profile: str = "default",
-    db_path: Optional[Path] = None,
-    force: bool = False,
-    dry_run: bool = False,
-) -> Dict[str, Any]:
-    root = Path(wiki_dir).resolve()
-    state_path = root / ".corpus-sync-state.json"
-    state = _read_state_file(state_path)
-    docs_state: Dict[str, Any] = state.setdefault("docs", {})
-
-    if not dry_run:
-        root.mkdir(parents=True, exist_ok=True)
-        for sub in ("raw", "entities", "runbooks", "cases"):
-            (root / sub).mkdir(parents=True, exist_ok=True)
-        schema_path = root / "SCHEMA.md"
-        if not schema_path.exists():
-            schema_path.write_text(
-                "# LLM Wiki Schema\n\n"
-                "本目录为本地安全运营知识库（`llm-wiki`），受控同步自仓库 `knowledge-base/`。\n",
-                encoding="utf-8",
-            )
-        log_path = root / "log.md"
-        if not log_path.exists():
-            log_path.write_text(
-                f"# {profile} · Wiki Log\n\n- `{_now_iso()}` 初始化本地 `llm-wiki` 目录。\n",
-                encoding="utf-8",
-            )
-
-    created: List[str] = []
-    updated: List[str] = []
-    skipped: List[str] = []
-    actions: List[Dict[str, str]] = []
-
-    for doc in bundle.documents:
-        target = _safe_resolve_under(root, doc.wiki_path)
-        existed = target.is_file()
-        existing_hash = _sha256_text(target.read_text(encoding="utf-8", errors="ignore")) if existed else ""
-
-        if not existed:
-            action = "created"
-            created.append(doc.wiki_path)
-        elif force or existing_hash != doc.sha256:
-            action = "updated"
-            updated.append(doc.wiki_path)
-        else:
-            action = "skipped"
-            skipped.append(doc.wiki_path)
-
-        actions.append({"doc_id": doc.doc_id, "target": doc.wiki_path, "action": action})
-        if not dry_run and action in ("created", "updated"):
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(doc.body_content, encoding="utf-8")
-
-        if not dry_run:
-            docs_state[doc.doc_id] = {
-                "wiki_path": doc.wiki_path,
-                "sha256": doc.sha256,
-                "updated_at": _now_iso(),
-            }
-
-    fts_refreshed = False
-    if not dry_run:
-        _upsert_managed_index_block(root / "index.md", profile, bundle.documents)
-        if created or updated:
-            ts = _now_iso()
-            with (root / "log.md").open("a", encoding="utf-8") as fh:
-                fh.write(
-                    f"- `{ts}` [corpus-sync] created={len(created)} updated={len(updated)} skipped={len(skipped)}\n"
-                )
-        state["last_sync_at"] = _now_iso()
-        state["profile"] = profile
-        _write_state_file(state_path, state)
-        if db_path:
-            fts_refreshed = _refresh_single_agent_fts(root, Path(db_path).resolve())
-
-    return {
-        "target": "llm-wiki",
-        "wiki_dir": str(root),
-        "dry_run": dry_run,
-        "total": len(bundle.documents),
-        "created": len(created),
-        "updated": len(updated),
-        "skipped": len(skipped),
-        "fts_refreshed": fts_refreshed,
-        "actions": actions,
-    }
-
-
-# ==================== Target 2: Direct OpenViking HTTP ====================
+# ==================== Target 1: Direct OpenViking HTTP ====================
 
 
 def _build_openviking_headers(
@@ -599,7 +378,7 @@ def sync_to_openviking(
             http.close()
 
 
-# ==================== Target 3: Platform KB API ====================
+# ==================== Target 2: Platform KB API ====================
 
 
 def sync_to_platform(
@@ -756,12 +535,12 @@ def _resolve_openviking_api_key(explicit: str) -> str:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Import or incrementally update repository SecOps knowledge-base/ into llm-wiki, OpenViking, or Platform KB."
+        description="Import or incrementally update repository SecOps knowledge-base/ into OpenViking, or Platform KB."
     )
     parser.add_argument(
         "--target",
         required=True,
-        choices=["llm-wiki", "openviking", "platform"],
+        choices=["openviking", "platform"],
         help="Destination knowledge backend",
     )
     parser.add_argument(
@@ -783,11 +562,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Preview create/update/skip plan without mutating target")
     parser.add_argument("--keep-frontmatter", action="store_true", help="Preserve YAML frontmatter in exported docs")
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON summary")
-
-    # llm-wiki options
-    parser.add_argument("--wiki-dir", default="", help="[llm-wiki] Target <profile_dir>/wiki directory")
-    parser.add_argument("--profile", default=os.getenv("ACTIVE_PROFILE", "default"), help="[llm-wiki] Profile name")
-    parser.add_argument("--db-path", default="", help="[llm-wiki] Optional single-agent SQLite DB path for FTS5 refresh")
 
     # openviking options
     parser.add_argument(
@@ -812,7 +586,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--platform-url",
         default=os.getenv("PLATFORM_URL", "http://127.0.0.1:3000"),
-        help="[platform] Hermes SecOps Studio base URL",
+        help="[platform] SecOps Studio base URL",
     )
     parser.add_argument(
         "--gateway-secret",
@@ -832,18 +606,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         keep_frontmatter=args.keep_frontmatter,
     )
 
-    if args.target == "llm-wiki":
-        if not args.wiki_dir:
-            parser.error("--wiki-dir is required when --target llm-wiki")
-        result = sync_to_llm_wiki(
-            bundle,
-            Path(args.wiki_dir),
-            profile=args.profile,
-            db_path=Path(args.db_path) if args.db_path else None,
-            force=args.force,
-            dry_run=args.dry_run,
-        )
-    elif args.target == "openviking":
+    if args.target == "openviking":
         result = sync_to_openviking(
             bundle,
             args.openviking_url,

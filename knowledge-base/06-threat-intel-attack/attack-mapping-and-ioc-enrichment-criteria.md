@@ -3,7 +3,6 @@ id: ti-attack-mapping-and-ioc-enrichment
 title: 高频 MITRE ATT&CK 技战术速查与 IOC 富化判定准则
 direction: 06-threat-intel-attack
 kb_id: kb-soc-runbooks
-wiki_path: cases/attack-mapping-and-ioc-enrichment-criteria.md
 version: "1.0"
 tags:
   - mitre-attack

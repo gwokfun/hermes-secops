@@ -387,7 +387,7 @@ async function runControl(action: 'cancel' | 'retry' | 'archive' | 'restore') {
     syncPolling();
     const msgMap: Record<typeof action, string> = {
       cancel: '已终止执行并锁定后续派发',
-      retry: '已重新激活任务并等待原生调度器执行',
+      retry: '已重新激活任务并等待DBOS 调度器执行',
       archive: '协作任务已归档（历史节点记录保持不变）',
       restore: '协作任务已还原至当前任务视图',
     };

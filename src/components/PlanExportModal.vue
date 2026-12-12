@@ -10,7 +10,7 @@ import {
   LogOut,
   X,
 } from 'lucide-vue-next';
-import { INTEGRATION_PLAN_V12 } from '../data/integrationPlanV12';
+import { AGNO_RUNTIME_PLAN } from '../data/agnoRuntimePlan';
 import {
   getAccessToken,
   googleLogout,
@@ -35,7 +35,7 @@ const isLoggingIn = ref(false);
 const isUploading = ref(false);
 const showConfirmDialog = ref(false);
 
-const fileName = ref(INTEGRATION_PLAN_V12.defaultFileName);
+const fileName = ref(AGNO_RUNTIME_PLAN.defaultFileName);
 const uploadFormat = ref<'google-doc' | 'markdown'>('google-doc');
 const uploadResult = ref<DriveUploadResult | null>(null);
 const errorMessage = ref<string | null>(null);
@@ -85,18 +85,18 @@ async function handleLogout() {
 }
 
 function handleDownloadLocal() {
-  const blob = new Blob([INTEGRATION_PLAN_V12.markdown], {
+  const blob = new Blob([AGNO_RUNTIME_PLAN.markdown], {
     type: 'text/markdown;charset=utf-8',
   });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `${fileName.value.trim() || INTEGRATION_PLAN_V12.defaultFileName}.md`;
+  link.download = `${fileName.value.trim() || AGNO_RUNTIME_PLAN.defaultFileName}.md`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
-  emit('toast', '已下载 v1.2 Markdown 方案文件到本地', 'success');
+  emit('toast', '已下载 Agno 运行时方案到本地', 'success');
 }
 
 function requestUploadConfirm() {
@@ -115,7 +115,7 @@ async function confirmUploadToDrive() {
   try {
     const result = await uploadPlanToGoogleDrive({
       fileName: fileName.value,
-      content: INTEGRATION_PLAN_V12.markdown,
+      content: AGNO_RUNTIME_PLAN.markdown,
       format: uploadFormat.value,
     });
     uploadResult.value = result;
@@ -152,10 +152,10 @@ async function confirmUploadToDrive() {
           </div>
           <div class="min-w-0">
             <h2 class="text-[15px] font-semibold truncate">
-              整合实施方案 {{ INTEGRATION_PLAN_V12.version }} · 导出与上传 Google Drive
+              Agno 运行时方案 {{ AGNO_RUNTIME_PLAN.version }} · 导出与上传 Google Drive
             </h2>
             <p class="text-[12px] text-slate-500 dark:text-slate-400 truncate">
-              文件已输出至 docs/security-ops-agent-integration-plan-v1.2.md
+              文档来源为 docs/agno-runtime-plan-v1.md
             </p>
           </div>
         </div>
@@ -301,7 +301,7 @@ async function confirmUploadToDrive() {
       <div class="flex-1 min-h-0 overflow-y-auto p-5 bg-white dark:bg-[#181b22]">
         <pre
           class="whitespace-pre-wrap break-words font-mono text-[12.5px] leading-6 text-slate-800 dark:text-slate-200"
-        >{{ INTEGRATION_PLAN_V12.markdown }}</pre>
+        >{{ AGNO_RUNTIME_PLAN.markdown }}</pre>
       </div>
     </div>
 

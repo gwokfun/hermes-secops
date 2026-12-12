@@ -1,10 +1,9 @@
 """
-Hermes SecOps v1.2 Lightweight High-Risk Boundary & State-Machine Tests (L4-lite).
+SecOps v1.2 Lightweight High-Risk Boundary & State-Machine Tests (L4-lite).
 
 Covers the highest-risk state machines, isolation contracts, and deployment invariants:
-1. ACP Process Pool (`bridge.process_pool.AcpProcessPool`):
-   - LRU eviction prefers oldest idle on-demand process and never evicts resident.
-   - Raises 503 POOL_EXHAUSTED when cap is reached and all running slots are resident or busy.
+1. Agno runtime (`bridge.process_pool.AgnoProcessPool`):
+   - Shared process and bounded concurrency with cancellation and plan validation.
    - `pending_recycle` drains active_sessions & active_tasks to 0 before restarting.
    - Disabled profiles are rejected with 503 AGENT_UNAVAILABLE.
 2. Structured Output Schema & WS `after_seq` Cursor:
@@ -13,14 +12,13 @@ Covers the highest-risk state machines, isolation contracts, and deployment inva
 3. Option C OpenViking, External MCP, Secret Isolation, & Container Parity:
    - Cross-KB 403/MCP isolation, 2-step upload, 404 session create, remote unreachable degradation.
    - Per-Profile external MCP Bearer formatting, unreachable host guard, & multi-turn history filter.
-   - KB JSON seed preservation, 0600 `.env` secret permissions & `.gitignore`, AMD64/ARM64 Compose sync, `hermes --yolo acp` arg order.
+   - KB JSON seed preservation, 0600 `.env` secret permissions & `.gitignore`, AMD64/ARM64 Compose sync, Agno runtime.
 """
 
 import argparse
 import asyncio
 import json
 import os
-import re
 import stat
 import sys
 import tempfile
@@ -34,44 +32,19 @@ import backend.config as backend_cfg_mod
 import backend.platform_deps as platform_deps_mod
 from backend.errors import ErrorCode, PlatformApiError
 import bridge.openviking_client as ov_client_mod
-import bridge.openviking_mcp as ov_mcp_mod
+import bridge.agno_runtime as runtime
 import bridge.process_pool as pool_mod
 import bridge.storage as storage_mod
 import httpx
-import bridge.main as bridge_main_mod
-from bridge.main import _build_session_mcp_servers, _validate_structured_output
+from bridge.main import _validate_structured_output
 from bridge.openviking_client import OpenVikingClient
-from bridge.storage import BridgeStorage, build_hermes_acp_toolset_config
+from bridge.storage import BridgeStorage
 
 
 ASSUMPTIONS = [
-    "ACP subprocess lifecycle is simulated in-memory via _FakeAcpClient to avoid killing live port-19000 processes.",
-    "Max process cap is temporarily patched to 2 inside pool tests to exercise eviction & 503 exhaustion deterministically.",
+    "Agno tool isolation tests use a temporary profile store and mocked network transports.",
     "WS after_seq replay cursor is verified against a real temporary SQLite BridgeStorage instance (cleaned automatically).",
 ]
-
-
-class _FakeAcpClient:
-    _pid_seq = 50000
-
-    def __init__(self, profile_name: str, hermes_home: Path, command: str, on_permission_audit: Any) -> None:
-        self.profile_name = profile_name
-        self.hermes_home = hermes_home
-        self.command = command
-        self.on_permission_audit = on_permission_audit
-        self.is_alive = False
-        self.pid: Optional[int] = None
-        self.memory_rss_mb = 42.0
-        self.stopped = False
-
-    async def start(self, timeout_sec: float = 30.0) -> None:
-        _FakeAcpClient._pid_seq += 1
-        self.pid = _FakeAcpClient._pid_seq
-        self.is_alive = True
-
-    async def stop(self) -> None:
-        self.is_alive = False
-        self.stopped = True
 
 
 class _FakePoolStorage:
@@ -104,7 +77,7 @@ async def b1_lru_eviction_protects_resident() -> str:
         "ondemand-old": {"name": "ondemand-old", "tier": "on_demand", "enabled": True},
         "ondemand-new": {"name": "ondemand-new", "tier": "on_demand", "enabled": True},
     }
-    pool = pool_mod.AcpProcessPool()
+    pool = pool_mod.AgnoProcessPool()
     fake_storage = _FakePoolStorage(profiles)
 
     with (
@@ -147,7 +120,7 @@ async def b3_pending_recycle_drains_before_restart() -> str:
     profiles = {
         "incident-triage": {"name": "incident-triage", "tier": "resident", "enabled": True},
     }
-    pool = pool_mod.AcpProcessPool()
+    pool = pool_mod.AgnoProcessPool()
     fake_storage = _FakePoolStorage(profiles)
 
     with (
@@ -180,7 +153,7 @@ async def b4_disabled_profile_rejected() -> str:
     profiles = {
         "disabled-agent": {"name": "disabled-agent", "tier": "on_demand", "enabled": False},
     }
-    pool = pool_mod.AcpProcessPool()
+    pool = pool_mod.AgnoProcessPool()
     fake_storage = _FakePoolStorage(profiles)
 
     with (
@@ -264,7 +237,7 @@ async def b6_ws_after_seq_monotonic_replay() -> str:
 
 
 async def b7_openviking_mcp_isolation_and_remote_http() -> str:
-    # 1. Verify openviking_mcp strictly enforces BOUND_KB_IDS across L0/L1/L2
+    # Exercise the actual role-bound tools used by Agno.
     with tempfile.TemporaryDirectory(prefix="vrf-ov-mcp-") as tmpdir:
         tmp_root = Path(tmpdir)
         tmp_settings = replace(
@@ -281,83 +254,20 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
                 "vrf-c2-sop.md",
                 b"# PowerShell C2 Hunt\nCheck parent process and beacon interval.\n",
             )
-            env_patch = {
-                "PROFILE_NAME": "incident-triage",
-                "BOUND_KB_IDS": "kb-soc-runbooks",
-                "BRIDGE_DATA_DIR": tmpdir,
-                "OPENVIKING_URL": "",
-            }
-            with patch.dict("os.environ", env_patch, clear=False):
-                # L0 allowed
-                l0 = json.loads(ov_mcp_mod._tool_kb_find({"query": "powershell c2", "limit": 3}))
-                assert l0["scoped_kbs"] == ["kb-soc-runbooks"]
-                assert any("kb-soc-runbooks" in h["uri"] for h in l0["hits"]), l0
-
-                # L0 cross-KB blocked
-                denied_l0 = json.loads(
-                    ov_mcp_mod._tool_kb_find({"query": "waf", "kb_id": "kb-sec-products"})
-                )
-                assert "越权拦截" in denied_l0.get("error", ""), denied_l0
-
-                # L1 & L2 allowed
-                uri_ok = "viking://resources/kb-soc-runbooks/vrf-c2-sop.md"
-                l1 = json.loads(ov_mcp_mod._tool_kb_overview({"uri": uri_ok}))
-                assert l1["layer"] == "L1_overview" and "PowerShell C2 Hunt" in l1["overview"], l1
-                l2 = json.loads(ov_mcp_mod._tool_kb_read({"uri": uri_ok}))
-                assert l2["layer"] == "L2_detail" and "beacon interval" in l2["content"], l2
-
-                # L1 & L2 cross-KB URI blocked
-                for fn in (ov_mcp_mod._tool_kb_overview, ov_mcp_mod._tool_kb_read):
-                    denied = json.loads(fn({"uri": "viking://resources/kb-biz-compliance/secret.md"}))
-                    assert "越权拦截" in denied.get("error", ""), denied
-
-                # trusted mode MCP headers attach BOTH gateway X-API-Key and Profile user identity
-                with patch.dict(
-                    "os.environ",
-                    {
-                        "OPENVIKING_AUTH_MODE": "trusted",
-                        "OPENVIKING_ACCOUNT": "secops-tenant",
-                        "OPENVIKING_API_KEY": "vrf-gateway-root-key",
-                    },
-                    clear=False,
-                ):
-                    mcp_hdrs = ov_mcp_mod._ov_headers()
-                    assert mcp_hdrs.get("X-OpenViking-Account") == "secops-tenant", mcp_hdrs
-                    assert mcp_hdrs.get("X-OpenViking-User") == "incident-triage", mcp_hdrs
-                    assert mcp_hdrs.get("X-OpenViking-Role") == "user", mcp_hdrs
-                    assert mcp_hdrs.get("X-API-Key") == "vrf-gateway-root-key", mcp_hdrs
-
-                # Swarm gateway children use OPENVIKING_KEY_FILE (0600 temp file) when OPENVIKING_API_KEY env is absent
-                ov_key_file = tmp_root / "ov-swarm-test.key"
-                ov_key_file.write_text("vrf-keyfile-secret\n", encoding="utf-8")
-                os.chmod(ov_key_file, 0o600)
-                with patch.dict(
-                    "os.environ",
-                    {
-                        "OPENVIKING_AUTH_MODE": "trusted",
-                        "OPENVIKING_ACCOUNT": "secops-tenant",
-                        "OPENVIKING_API_KEY": "",
-                        "OPENVIKING_KEY_FILE": str(ov_key_file),
-                    },
-                    clear=False,
-                ):
-                    mcp_kf_hdrs = ov_mcp_mod._ov_headers()
-                    assert mcp_kf_hdrs.get("X-API-Key") == "vrf-keyfile-secret", mcp_kf_hdrs
-                    assert mcp_kf_hdrs.get("X-OpenViking-User") == "incident-triage", mcp_kf_hdrs
-                    assert mcp_kf_hdrs.get("X-OpenViking-Role") == "user", mcp_kf_hdrs
-
-                with patch.dict(
-                    "os.environ",
-                    {
-                        "OPENVIKING_AUTH_MODE": "api_key",
-                        "OPENVIKING_API_KEY": "vrf-explicit-user-key",
-                    },
-                    clear=False,
-                ):
-                    mcp_key_hdrs = ov_mcp_mod._ov_headers()
-                    assert mcp_key_hdrs.get("X-API-Key") == "vrf-explicit-user-key", mcp_key_hdrs
-                    assert "X-OpenViking-User" not in mcp_key_hdrs, mcp_key_hdrs
-                    assert "X-OpenViking-Account" not in mcp_key_hdrs, mcp_key_hdrs
+            with patch.object(runtime, "storage", st), patch.object(ov_client_mod, "storage", st), patch.object(ov_client_mod, "bridge_settings", tmp_settings), patch.object(runtime, "openviking_client", OpenVikingClient()):
+                cfg = st.get_profile_config("incident-triage")
+                tools = {t.__name__: t for t in runtime.build_tools("incident-triage", cfg)[0]}
+                hits = await tools["kb_find"]("powershell")
+                assert hits and all("kb-soc-runbooks" in h["viking_uri"] for h in hits), hits
+                assert not await tools["kb_find"]("waf", "kb-sec-products")
+                for op in ("kb_overview", "kb_read"):
+                    assert await tools[op](hits[0]["viking_uri"])
+                    try:
+                        await tools[op]("viking://resources/kb-sec-products/denied.md")
+                    except PlatformApiError as exc:
+                        assert exc.status_code == 403
+                    else:
+                        raise AssertionError("cross-profile read was not blocked")
 
     # 2. Verify OpenVikingClient remote HTTP mode (temp_file_id upload, remote error propagation, delete cleanup, 404 session auto-create, memories schema, L1/L2 scope, skill target_uri, Option A seed KB bootstrap)
     seen_requests: List[tuple[str, str, Dict[str, str], bytes]] = []
@@ -672,7 +582,7 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
                     assert ak_hdrs == {"X-API-Key": "vrf-ov-root-key"}, ak_hdrs
             finally:
                 await ov.close()
-    return "verified trusted-mode gateway key + Profile isolation, OPENVIKING_KEY_FILE, viking://agent/skills target_uri, & Option A seed KB bootstrap"
+    return "verified trusted-mode gateway key + Profile isolation, viking://agent/skills target_uri, & Option A seed KB bootstrap"
 
 
 async def b8_session_mcp_and_history_boundaries() -> str:
@@ -688,27 +598,18 @@ async def b8_session_mcp_and_history_boundaries() -> str:
         with patch.object(storage_mod, "bridge_settings", tmp_settings):
             st = BridgeStorage()
             st.write_profile_env_secret("incident-triage", {"MCP_MCP_SIEM_RO_SECRET": "tok-vrf-secret"})
-            trusted_ov_settings = replace(
-                tmp_settings,
-                openviking_auth_mode="trusted",
-                openviking_api_key="vrf-ov-root-secret",
-            )
-            with (
-                patch.object(bridge_main_mod, "storage", st),
-                patch.object(bridge_main_mod, "bridge_settings", trusted_ov_settings),
-            ):
-                # With reachability check enabled, dummy *.internal host is safely skipped (no hang)
-                safe_servers = _build_session_mcp_servers("incident-triage", check_reachable=True)
-                assert [s["name"] for s in safe_servers] == ["openviking_kb"], safe_servers
-                ov_env = {e["name"]: e["value"] for e in safe_servers[0]["env"]}
-                assert ov_env.get("OPENVIKING_AUTH_MODE") == "trusted", ov_env
-                assert ov_env.get("OPENVIKING_API_KEY") == "vrf-ov-root-secret", ov_env
+            from types import SimpleNamespace
+            async def events(*args, **kwargs):
+                yield SimpleNamespace(event="RunContent", content="ok")
 
-                # With reachability check bypassed, HttpMcpServer wire schema + Bearer header are emitted
-                full_servers = _build_session_mcp_servers("incident-triage", check_reachable=False)
-                ext = next(s for s in full_servers if s["name"] == "mcp-siem-ro")
-                assert ext["type"] == "http" and ext["url"] == "http://siem-mcp.internal:8091/mcp", ext
-                assert ext["headers"] == [{"name": "Authorization", "value": "Bearer tok-vrf-secret"}], ext
+            with patch.object(runtime, "storage", st), patch("agno.tools.mcp.MCPTools") as factory, patch.object(runtime.Agent, "arun", events):
+                factory.return_value.__aenter__.side_effect = ConnectionError("offline")
+                assert await runtime.execute("incident-triage", "test") == "ok"
+                args = factory.call_args.kwargs
+                assert args["headers"] == {"Authorization": "Bearer tok-vrf-secret"}
+                assert args["transport"] == "streamable-http"
+                assert args["url"] == "http://siem-mcp.internal:8091/mcp"
+                assert args["include_tools"] == st.get_profile_config("incident-triage")["mcp_servers"][0]["tools"]
 
             # Multi-turn history query skips tool_call rows and returns strictly seq < before_seq
             conv = st.create_conversation(
@@ -878,14 +779,10 @@ async def b11_container_parity_and_runtime_invariants() -> str:
         allowed_platform_diff = ("linux/amd64" in a and "linux/arm64" in b) or lineno <= 3
         assert allowed_platform_diff, f"Non-platform Compose drift at line {lineno}: {a!r} vs {b!r}"
 
-    # Verify hermes --yolo acp arg order (never hermes acp --yolo)
-    for compose_text in ("\n".join(amd64_lines), "\n".join(arm64_lines)):
-        assert "ACP_COMMAND" not in compose_text
-        assert "hermes acp --yolo" not in compose_text
-
-    # Verify bridge/acp_client.py strips PYTHONPATH for real hermes subprocesses
-    acp_src = (root / "bridge" / "acp_client.py").read_text(encoding="utf-8")
-    assert 'env.pop("PYTHONPATH", None)' in acp_src
+    for path in ("bridge/acp_client.py", "bridge/hermes_dashboard_client.py", "scripts/fetch_slim_hermes.sh", "single-agent/Dockerfile"):
+        assert not (root / path).exists(), path
+    for text in ("\n".join(amd64_lines), "\n".join(arm64_lines)):
+        assert "ACP_COMMAND" not in text and "HERMES_" not in text
 
     # Verify .pydeps has 0 symlinks
     pydeps_dir = root / ".pydeps"
@@ -893,7 +790,7 @@ async def b11_container_parity_and_runtime_invariants() -> str:
         symlinks = [p for p in pydeps_dir.rglob("*") if p.is_symlink()]
         assert not symlinks, f".pydeps contains symlinks: {symlinks[:3]}"
 
-    # Verify locked versions baseline (Node 24.*, Python 3.14, Hermes 0.23.1, OpenViking 0.5.6.2)
+    # Verify locked versions baseline (Node 24.*, Python 3.14, Agno 3.3.3, OpenViking 0.5.6.2)
     assert (root / ".nvmrc").read_text(encoding="utf-8").strip() == "24"
     pkg = json.loads((root / "package.json").read_text(encoding="utf-8"))
     assert pkg.get("engines", {}).get("node") == "24.x", pkg.get("engines")
@@ -906,10 +803,12 @@ async def b11_container_parity_and_runtime_invariants() -> str:
     assert 'OPENVIKING_LOCKED_VERSION="0.5.6.2"' in secops_df
     assert "COPY public ./public" not in secops_df
     assert "firebase-applet-config.json" in secops_df
-    assert "docs/security-ops-agent-integration-plan-v1.2.md" in secops_df
+    assert "docs/agno-runtime-plan-v1.md" in secops_df
+    assert (root / "docs/agno-runtime-plan-v1.md").is_file()
+    assert "docs/agno-runtime-plan-v1.md?raw" in (root / "src/data/agnoRuntimePlan.ts").read_text()
 
     dockerignore_text = (root / ".dockerignore").read_text(encoding="utf-8")
-    assert "!docs/security-ops-agent-integration-plan-v1.2.md" in dockerignore_text
+    assert "!docs/agno-runtime-plan-v1.md" in dockerignore_text
     assert "\ndocs/\n" not in f"\n{dockerignore_text}\n"
 
     rt_df = (root / "docker" / "agent-runtime" / "Dockerfile").read_text(encoding="utf-8")
@@ -939,8 +838,6 @@ async def b11_container_parity_and_runtime_invariants() -> str:
     assert ov_conf_ex.get("server", {}).get("auth_mode") == "trusted", ov_conf_ex
     assert ov_conf_ex.get("server", {}).get("root_api_key"), ov_conf_ex
 
-    fetch_sh = (root / "scripts" / "fetch_slim_hermes.sh").read_text(encoding="utf-8")
-    assert 'HERMES_GIT_REF="${HERMES_GIT_REF:-v0.23.1}"' in fetch_sh
 
     reqs_text = (root / "backend" / "requirements.txt").read_text(encoding="utf-8")
     assert "pydantic==2." in reqs_text and "fastapi==0.133.1" in reqs_text, reqs_text
@@ -954,66 +851,25 @@ async def b11_container_parity_and_runtime_invariants() -> str:
     assert "OPENVIKING_AUTH_MODE=trusted" in env_docker_ex and "OPENVIKING_PORT=" not in env_docker_ex
     assert "OPENVIKING_CONFIG_FILE=/app/.openviking/ov.conf" in env_docker_ex
 
-    # Verify minimal allowlisted subprocess env strips all Bridge/Platform service secrets
-    from bridge.config import build_hermes_subprocess_env
     from bridge.swarm_service import SwarmService
-
-    polluted_env = {
-        "PATH": "/usr/bin:/bin",
-        "HOME": "/tmp/home",
-        "BRIDGE_SERVICE_TOKEN": "leak-bridge-tok",
-        "OPENVIKING_API_KEY": "leak-ov-root",
-        "PLATFORM_GATEWAY_SECRET": "leak-gw-secret",
-        "ALERT_API_TOKEN": "leak-alert-tok",
-        "OPENAI_API_KEY": "leak-global-openai",
-        "PYTHONPATH": "/tmp/bad-py",
-    }
-    clean_env = build_hermes_subprocess_env(extra={"HERMES_HOME": "/tmp/prof-1", "HERMES_YOLO_MODE": "1"}, source_env=polluted_env)
-    assert clean_env.get("HERMES_HOME") == "/tmp/prof-1" and clean_env.get("PATH") == "/usr/bin:/bin", clean_env
-    for secret_var in (
-        "BRIDGE_SERVICE_TOKEN",
-        "OPENVIKING_API_KEY",
-        "PLATFORM_GATEWAY_SECRET",
-        "ALERT_API_TOKEN",
-        "OPENAI_API_KEY",
-        "PYTHONPATH",
-    ):
-        assert secret_var not in clean_env, (secret_var, clean_env)
-
     assert not hasattr(SwarmService, "_run_kanban_cli")
     assert "subprocess" not in (root / "bridge/agno_runtime.py").read_text()
     return (
         f"verified AMD64/ARM64 Compose parity ({len(diffs)} platform-only diffs), "
-        "internal-only OpenViking trusted mode + ov.conf mount, Node 24 / Python 3.14 / Hermes 0.23.1 / OpenViking 0.5.6.2 locks, & subprocess env allowlist isolation"
+        "internal OpenViking, Node 24 / Python 3.14 / Agno 3.3.3 and OpenViking locks"
     )
 
 
-async def b12_hermes_acp_readonly_toolset_enforcement() -> str:
-    # 1. Read-only profile config mapping must emit platform_toolsets.acp & disabled_toolsets blocking file/terminal/code_execution
-    acp_toolsets, disabled_toolsets = build_hermes_acp_toolset_config(["openviking_search", "read_file"])
-    assert "file" not in acp_toolsets and "terminal" not in acp_toolsets, acp_toolsets
-    assert "file" in disabled_toolsets, disabled_toolsets
-    assert "terminal" in disabled_toolsets, disabled_toolsets
-    assert "code_execution" in disabled_toolsets, disabled_toolsets
-
-    # 2. Seed profiles on disk must include platform_toolsets.acp + agent.disabled_toolsets
-    with tempfile.TemporaryDirectory(prefix="vrf-acp-tools-") as tmpdir:
-        tmp_root = Path(tmpdir)
-        tmp_settings = replace(
-            storage_mod.bridge_settings,
-            data_dir=tmp_root,
-            profiles_dir=tmp_root / "profiles",
-            openviking_dir=tmp_root / "openviking",
-            db_path=tmp_root / "bridge.db",
-        )
-        with patch.object(storage_mod, "bridge_settings", tmp_settings):
-            st = BridgeStorage()
-            for pname in ("incident-triage", "sec-product-ops", "biz-consult"):
-                cfg_text = (st.profile_dir(pname) / "config.yaml").read_text(encoding="utf-8")
-                assert "platform_toolsets:" in cfg_text, (pname, cfg_text)
-                assert "disabled_toolsets:" in cfg_text, (pname, cfg_text)
-                assert "- terminal" in cfg_text and "- file" in cfg_text, (pname, cfg_text)
-    return "verified read-only ACP platform_toolsets + disabled_toolsets block file/terminal/code_execution"
+async def b12_agno_readonly_toolset_enforcement() -> str:
+    cfg = {"enabled_toolsets": ["read_file", "terminal", "execute_code"], "bound_kb_ids": ["kb-soc-runbooks"]}
+    with patch.object(runtime, "skills_for", return_value={}):
+        assert not runtime.build_tools("incident-triage", cfg)[0]
+        cfg["enabled_toolsets"].append("openviking_search")
+        tools = runtime.build_tools("incident-triage", cfg)[0]
+        assert {t.__name__ for t in tools} == {"kb_find", "kb_overview", "kb_read"}
+        cfg["bound_kb_ids"] = []
+        assert not runtime.build_tools("incident-triage", cfg)[0]
+    return "only scoped read-only knowledge tools are exposed"
 
 
 async def b13_production_auth_boundary_and_tool_ownership() -> str:
@@ -1183,7 +1039,7 @@ async def b14_alert_api_deeplink_resolver() -> str:
     return "verified ALERT_API_URL 200 structured summary, 403/404 upstream propagation, & 503 unconfigured guard"
 
 
-async def b15_swarm_profile_cli_mcp_and_single_dispatcher() -> str:
+async def b15_swarm_profile_mcp_secret_isolation() -> str:
     with tempfile.TemporaryDirectory(prefix="vrf-swarm-cfg-") as tmpdir:
         tmp_root = Path(tmpdir)
         tmp_settings = replace(
@@ -1194,7 +1050,6 @@ async def b15_swarm_profile_cli_mcp_and_single_dispatcher() -> str:
             db_path=tmp_root / "bridge.db",
             openviking_auth_mode="trusted",
             openviking_api_key="vrf-ov-root-do-not-leak",
-            openviking_key_file=str(tmp_root / "ov-gateway.key"),
         )
         with patch.object(storage_mod, "bridge_settings", tmp_settings):
             st = BridgeStorage()
@@ -1220,70 +1075,17 @@ async def b15_swarm_profile_cli_mcp_and_single_dispatcher() -> str:
             )
             st._write_profile_files(cfg)
 
-            cfg_path = tmp_root / "profiles" / "incident-triage" / "config.yaml"
-            env_path = tmp_root / "profiles" / "incident-triage" / ".env"
-            raw_yaml = cfg_path.read_text(encoding="utf-8")
-
-            # 1. Single dispatch entry: kanban.dispatch_in_gateway must be false
-            assert "dispatch_in_gateway: false" in raw_yaml, raw_yaml
-
-            # Extract platform_toolsets acp and cli blocks
-            m_pt = re.search(r"platform_toolsets:\n(.*?)\nagent:", raw_yaml, re.DOTALL)
-            assert m_pt, raw_yaml
-            pt_block = m_pt.group(1)
-            acp_part, cli_part = pt_block.split("  cli:", 1)
-
-            # 2. platform_toolsets.cli inherits Profile toolsets + mcp-openviking_kb & external mcp (no downgrade)
-            assert "mcp-openviking_kb" in cli_part, cli_part
-            assert "mcp-openviking_kb" not in acp_part, acp_part
-            assert f"mcp-{mcp_id}" in cli_part, cli_part
-            for danger in ("terminal", "file", "execute_code", "code_execution"):
-                assert f"- {danger}" not in cli_part, (danger, cli_part)
-
-            # 2b. When a Profile ALREADY configures terminal/execute_code, CLI mode inherits them directly (no read-only downgrade)
-            cfg_exec = dict(cfg)
-            cfg_exec["enabled_toolsets"] = ["openviking_search", "terminal", "execute_code"]
-            st._write_profile_files(cfg_exec)
-            exec_yaml = cfg_path.read_text(encoding="utf-8")
-            m_pt_exec = re.search(r"platform_toolsets:\n(.*?)\nagent:", exec_yaml, re.DOTALL)
-            assert m_pt_exec, exec_yaml
-            _, cli_exec_part = m_pt_exec.group(1).split("  cli:", 1)
-            assert "- terminal" in cli_exec_part and "- code_execution" in cli_exec_part, cli_exec_part
-            assert "mcp-openviking_kb" in cli_exec_part, cli_exec_part
-
-            # 3. mcp_servers contains openviking_kb (OPENVIKING_KEY_FILE, never root key in .env or plaintext config) & external HTTP MCP with ${VAR}
-            assert "mcp_servers:" in raw_yaml and "openviking_kb:" in raw_yaml, raw_yaml
-            assert 'OPENVIKING_AUTH_MODE: "trusted"' in raw_yaml, raw_yaml
-            assert f'OPENVIKING_KEY_FILE: {json.dumps(tmp_settings.openviking_key_file)}' in raw_yaml, raw_yaml
-            assert "OPENVIKING_API_KEY" not in raw_yaml, raw_yaml
-            assert "vrf-ov-root-do-not-leak" not in raw_yaml, raw_yaml
-            assert "vrf-ov-root-do-not-leak" not in env_path.read_text(encoding="utf-8"), "Root OV key leaked into profile .env!"
-            from bridge.config import sync_openviking_key_file
-            key_path = sync_openviking_key_file(tmp_settings)
-            assert key_path is not None and key_path.exists()
-            assert key_path.read_text(encoding="utf-8") == "vrf-ov-root-do-not-leak"
-            assert (key_path.stat().st_mode & 0o777) == 0o600
-            assert f"  {mcp_id}:" in raw_yaml, raw_yaml
-            assert secret_val not in raw_yaml, "Plaintext MCP secret leaked into config.yaml!"
-            assert f"${{{env_key}}}" in raw_yaml, raw_yaml
-            assert (env_path.stat().st_mode & 0o777) == 0o600, oct(env_path.stat().st_mode)
-
-            # 4. Pre-existing volume upgrade: stale OPENVIKING_API_KEY / stale OPENVIKING_KEY_FILE is migrated on startup
-            st.write_profile_env_secret("incident-triage", {"OPENVIKING_API_KEY": "vrf-stale-admin-key"})
-            cfg_path.write_text(
-                raw_yaml.replace(
-                    f'OPENVIKING_KEY_FILE: {json.dumps(tmp_settings.openviking_key_file)}',
-                    'OPENVIKING_API_KEY: "${OPENVIKING_API_KEY}"',
-                ),
-                encoding="utf-8",
-            )
-            st._ensure_eager_mcp_config()
-            migrated_yaml = cfg_path.read_text(encoding="utf-8")
-            assert 'OPENVIKING_AUTH_MODE: "trusted"' in migrated_yaml and "OPENVIKING_API_KEY" not in migrated_yaml
-            assert f'OPENVIKING_KEY_FILE: {json.dumps(tmp_settings.openviking_key_file)}' in migrated_yaml
-            assert "OPENVIKING_API_KEY=" not in env_path.read_text(encoding="utf-8")
-            assert (env_path.stat().st_mode & 0o777) == 0o600, oct(env_path.stat().st_mode)
-    return "verified kanban.dispatch_in_gateway=false, cli inherits profile toolsets + mcp, trusted OPENVIKING_KEY_FILE (0600) without profile .env leak, & ${VAR} 0600 secret"
+            pdir = st.profile_dir("incident-triage")
+            assert not (pdir / "config.yaml").exists()
+            assert st.read_profile_env("incident-triage")[env_key] == secret_val
+            assert stat.S_IMODE((pdir / ".env").stat().st_mode) == 0o600
+            for file in ("profile_meta.json", "mcp_servers.json", ".env"):
+                text = (pdir / file).read_text()
+                assert tmp_settings.openviking_api_key not in text
+                if file != ".env":
+                    assert secret_val not in text
+            assert st.get_profile_config("incident-triage")["mcp_servers"][0]["tools"] == ["search_alerts"]
+    return "MCP credentials remain confined to the role environment, service keys never persisted"
 
 
 async def b16_swarm_synthesizer_schema_and_path_url_guards() -> str:
@@ -1985,7 +1787,6 @@ async def b20_swarm_templates_and_dag_topology_inspector_contract() -> str:
 async def b21_profile_distribution_native_sync_and_isolation() -> str:
     import shutil
     from backend.errors import PlatformApiError
-    from bridge.hermes_dashboard_client import HermesDashboardClient
     from bridge.profile_distribution import (
         apply_upstream_sync,
         build_baseline_revisions,
@@ -2012,19 +1813,15 @@ async def b21_profile_distribution_native_sync_and_isolation() -> str:
 
     with tempfile.TemporaryDirectory(prefix="vrf-prof-dist-") as tmpdir:
         tmp_root = Path(tmpdir)
-        native_home = tmp_root / "hermes_native"
+        native_home = tmp_root / "bridge_data" / "profiles" / "vrf-local"
         native_home.mkdir(parents=True, exist_ok=True)
         # Copy catalog into temp dir so we can simulate upstream Distribution version bumps safely
         tmp_catalog = tmp_root / "profiles_catalog"
         shutil.copytree(catalog_root, tmp_catalog)
 
-        # 2. Populate synthetic Hermes native default profile (~/.hermes) with .env, symlink skill, and valid local skills
+        # Local profile fixture with a symlink to an out-of-scope file
         (native_home / "SOUL.md").write_text("# Native Default Soul\nReadonly SOC helper.\n", encoding="utf-8")
         (native_home / "AGENTS.md").write_text("# Native Default Agents\nCheck logs first.\n", encoding="utf-8")
-        (native_home / "config.yaml").write_text(
-            "model:\n  default: qwen3-72b-secops\nplatform_toolsets:\n  acp:\n    - search\n",
-            encoding="utf-8",
-        )
         (native_home / ".env").write_text(
             "OPENAI_API_KEY=sk-shared-platform-key\nBRIDGE_SERVICE_TOKEN=forbid-token\nOPENVIKING_API_KEY=forbid-ov\n",
             encoding="utf-8",
@@ -2037,18 +1834,12 @@ async def b21_profile_distribution_native_sync_and_isolation() -> str:
         secret_outside.write_text("SECRET_OUTSIDE", encoding="utf-8")
         (native_home / "skills" / "evil-link.md").symlink_to(secret_outside)
 
-        # Populate synthetic Hermes native named profile (~/.hermes/profiles/custom-soc)
-        ext_prof = native_home / "profiles" / "custom-soc"
-        ext_prof.mkdir(parents=True, exist_ok=True)
-        (ext_prof / "AGENTS.md").write_text("# Custom SOC Profile\n", encoding="utf-8")
-
         tmp_settings = replace(
             storage_mod.bridge_settings,
             data_dir=tmp_root / "bridge_data",
             profiles_dir=tmp_root / "bridge_data" / "profiles",
             openviking_dir=tmp_root / "bridge_data" / "openviking",
             db_path=tmp_root / "bridge_data" / "bridge.db",
-            hermes_native_home=native_home,
             profiles_catalog_dir=tmp_catalog,
         )
         with patch.object(storage_mod, "bridge_settings", tmp_settings):
@@ -2058,17 +1849,16 @@ async def b21_profile_distribution_native_sync_and_isolation() -> str:
             unmanaged.mkdir(parents=True, exist_ok=True)
             (unmanaged / "SOUL.md").write_text("# Unmanaged local soul\n", encoding="utf-8")
 
-            # 3. Verify list_native_profiles discovers all real on-disk catalog + host native + local dirs
+            # 3. Verify list_native_profiles discovers all real on-disk catalog + local dirs
             native_payload = st.list_native_profiles()
             items = native_payload["items"]
             by_id = {i["source_id"]: i for i in items}
             assert native_payload["summary"]["catalog_count"] == 6, native_payload["summary"]
             assert "catalog:phishing-analyst" in by_id and by_id["catalog:phishing-analyst"]["already_managed"] is False
             assert "catalog:incident-triage" in by_id and by_id["catalog:incident-triage"]["already_managed"] is True
-            assert "hermes_default:default" in by_id and by_id["hermes_default:default"]["direct_reference_on_adopt"] is True
-            assert "hermes_profile:custom-soc" in by_id
+            assert all(k.startswith(("catalog:", "bridge:", "platform:")) for k in by_id)
             assert "bridge:vrf-raw-local" in by_id
-            def_item = by_id["hermes_default:default"]
+            def_item = by_id["bridge:vrf-local"]
             assert "triage-checklist" in def_item["skills"] and "custom-hunt" in def_item["skills"]
             assert "evil-link" not in def_item["skills"], def_item["skills"]
             assert "sk-shared-platform-key" not in json.dumps(native_payload, ensure_ascii=False)
@@ -2078,10 +1868,10 @@ async def b21_profile_distribution_native_sync_and_isolation() -> str:
                 ("no-colon", 400),
                 ("catalog:../etc", 400),
                 ("bridge:../etc", 400),
-                ("hermes_profile:../../root", 400),
+                ("external:../../root", 400),
                 ("file:etc", 400),
-                ("hermes_default:not-default", 400),
-                ("hermes_profile:does-not-exist", 404),
+                ("external:default", 400),
+                ("bridge:does-not-exist", 404),
                 ("catalog:does-not-exist", 404),
             ):
                 got_status = 0
@@ -2097,26 +1887,19 @@ async def b21_profile_distribution_native_sync_and_isolation() -> str:
             assert resolved_cat["slug"] == "incident-triage"
             assert resolved_cat["package"] is not None and resolved_cat["dir"].is_dir()
 
-            # 5. Direct-reference binding & safe unbind preserves host ~/.hermes files; default deletion blocked
-            st.set_native_binding("default", native_home, "hermes_home_default")
-            assert st.is_direct_reference_profile("default") is True
-            assert st.profile_dir("default") == native_home.resolve()
-            st.remove_native_binding("default")
-            assert st.is_direct_reference_profile("default") is False
-            assert (native_home / "AGENTS.md").exists() and (native_home / "SOUL.md").exists()
-
-            dash = HermesDashboardClient()
-            default_del_status = 0
+            assert st.resolve_native_or_catalog_source("bridge:vrf-local")["dir"] == native_home
+            (st.profiles_dir / "vrf-outside").symlink_to(tmp_root)
             try:
-                await dash.delete_profile("default")
+                st.profile_dir("vrf-outside")
             except PlatformApiError as exc:
-                default_del_status = exc.status_code
-            assert default_del_status == 400, default_del_status
+                assert exc.status_code == 400
+            else:
+                raise AssertionError("outside symlink accepted")
 
             # 6. Shared platform .env key inheritance preserves OPENAI_API_KEY (0600) while stripping forbidden service tokens
             seed_env = st.profile_dir("incident-triage") / ".env"
             seed_env.write_text(
-                "OPENAI_API_KEY=sk-platform-shared-999\nOPENAI_BASE_URL=http://127.0.0.1:18999/v1\nBRIDGE_SERVICE_TOKEN=leak-bad\nOPENVIKING_API_KEY=leak-ov\nHERMES_DASHBOARD_SESSION_TOKEN=leak-dash\n",
+                "OPENAI_API_KEY=sk-platform-shared-999\nOPENAI_BASE_URL=http://127.0.0.1:18999/v1\nBRIDGE_SERVICE_TOKEN=leak-bad\nOPENVIKING_API_KEY=leak-ov\nMCP_GATEWAY_TOKEN=leak-dash\n",
                 encoding="utf-8",
             )
             dst_slug = "vrf-inherited-env"
@@ -2128,7 +1911,7 @@ async def b21_profile_distribution_native_sync_and_isolation() -> str:
             assert mode == 0o600, oct(mode)
             env_text = dst_env.read_text(encoding="utf-8")
             assert "OPENAI_API_KEY=sk-platform-shared-999" in env_text, env_text
-            assert "BRIDGE_SERVICE_TOKEN" not in env_text and "OPENVIKING_API_KEY" not in env_text and "HERMES_DASHBOARD_SESSION_TOKEN" not in env_text
+            assert "BRIDGE_SERVICE_TOKEN" not in env_text and "OPENVIKING_API_KEY" not in env_text and "MCP_GATEWAY_TOKEN" not in env_text
 
             # 7. 3-way per-module Distribution diff & selective manual sync (Option 3)
             pa_pkg_v1 = load_catalog_distribution(tmp_catalog, "phishing-analyst")
@@ -2277,15 +2060,12 @@ async def b21_profile_distribution_native_sync_and_isolation() -> str:
         "ProfileUpstreamSyncDrawer.vue must read top-level prompts/tools_mcp/skills"
     )
 
-    return "verified 6 on-disk Distribution profiles, direct-ref safe unbind, 0600 shared .env inheritance, 3-way selective module sync & local MCP/SOUL preservation, & frontend contracts"
+    return "verified 6 on-disk Distribution profiles, local path isolation, 0600 shared .env inheritance, 3-way selective module sync & local MCP/SOUL preservation, & frontend contracts"
 
 
-async def b22_derived_lineage_dashboard_client_and_diff_schema_parity() -> str:
+async def b22_derived_lineage_and_diff_schema_parity() -> str:
     import shutil
-    import bridge.hermes_dashboard_client as dash_mod
-    from backend.errors import PlatformApiError
     from backend.mock_bridge import MockBridgeStore
-    from bridge.hermes_dashboard_client import HermesDashboardClient
     from bridge.profile_distribution import (
         apply_upstream_sync,
         build_baseline_revisions,
@@ -2300,8 +2080,6 @@ async def b22_derived_lineage_dashboard_client_and_diff_schema_parity() -> str:
         tmp_root = Path(tmpdir)
         tmp_catalog = tmp_root / "profiles_catalog"
         shutil.copytree(repo_catalog, tmp_catalog)
-        native_home = tmp_root / "hermes_native"
-        native_home.mkdir(parents=True, exist_ok=True)
 
         tmp_settings = replace(
             storage_mod.bridge_settings,
@@ -2310,7 +2088,6 @@ async def b22_derived_lineage_dashboard_client_and_diff_schema_parity() -> str:
             openviking_dir=tmp_root / "bridge_data" / "openviking",
             db_path=tmp_root / "bridge_data" / "bridge.db",
             profiles_catalog_dir=tmp_catalog,
-            hermes_native_home=native_home,
         )
 
         # 1. Derived weak-lineage: additive sync, ignore_version -> auto-resurface on bump, detach_lineage
@@ -2413,90 +2190,6 @@ async def b22_derived_lineage_dashboard_client_and_diff_schema_parity() -> str:
             st._write_profile_files(cur)
             assert st.resolve_upstream_package(st.get_profile_config(drv_slug)) is None
 
-        # 2. HermesDashboardClient HTTP API (X-Hermes-Session-Token) & sanitized CLI fallback
-        captured_http: Dict[str, Any] = {}
-
-        def _dash_handler(request: httpx.Request) -> httpx.Response:
-            captured_http["url"] = str(request.url)
-            captured_http["token"] = request.headers.get("X-Hermes-Session-Token")
-            captured_http["body"] = json.loads(request.content.decode("utf-8"))
-            return httpx.Response(200, json={"ok": True, "path": str(native_home / "profiles" / "vrf-api-clone")})
-
-        http_settings = replace(
-            dash_mod.bridge_settings,
-            hermes_dashboard_url="http://127.0.0.1:19119",
-            hermes_dashboard_token="vrf-dash-tok-42",
-            hermes_dashboard_autostart=False,
-            hermes_native_home=native_home,
-        )
-        with patch.object(dash_mod, "bridge_settings", http_settings):
-            client_http = HermesDashboardClient()
-            client_http._client = httpx.AsyncClient(transport=httpx.MockTransport(_dash_handler))
-            try:
-                api_res = await client_http.create_or_clone_profile(
-                    name="vrf-api-clone",
-                    clone_from="default",
-                    description="Dashboard API clone test",
-                )
-            finally:
-                await client_http.close()
-        assert api_res["ok"] is True and api_res["channel"] == "hermes_dashboard_api", api_res
-        assert captured_http["token"] == "vrf-dash-tok-42", captured_http
-        assert captured_http["body"]["clone_from"] == "default" and captured_http["body"]["clone_channels"] is False
-
-        # CLI fallback when Dashboard API is disabled: verifies command args & stripped secrets/PYTHONPATH
-        fake_hermes = tmp_root / "fake-hermes"
-        fake_hermes.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        fake_hermes.chmod(0o755)
-        cli_settings = replace(
-            dash_mod.bridge_settings,
-            hermes_dashboard_url="",
-            hermes_dashboard_token="",
-            hermes_dashboard_autostart=False,
-            hermes_bin=str(fake_hermes),
-            hermes_native_home=native_home,
-        )
-        captured_cli: Dict[str, Any] = {}
-
-        class _FakeProc:
-            returncode = 0
-
-            async def communicate(self) -> tuple[bytes, bytes]:
-                return (b"created", b"")
-
-        async def _fake_exec(*cmd: str, **kwargs: Any) -> _FakeProc:
-            captured_cli["cmd"] = list(cmd)
-            captured_cli["env"] = dict(kwargs.get("env") or {})
-            return _FakeProc()
-
-        polluted = {
-            "PYTHONPATH": "/tmp/bad-py",
-            "BRIDGE_SERVICE_TOKEN": "leak-bridge",
-            "OPENVIKING_API_KEY": "leak-ov",
-        }
-        with (
-            patch.object(dash_mod, "bridge_settings", cli_settings),
-            patch.dict("os.environ", polluted, clear=False),
-            patch.object(dash_mod.asyncio, "create_subprocess_exec", side_effect=_fake_exec),
-        ):
-            client_cli = HermesDashboardClient()
-            cli_res = await client_cli.create_or_clone_profile(
-                name="vrf-cli-clone",
-                clone_from="default",
-                description="CLI fallback clone",
-            )
-            default_del_400 = False
-            try:
-                await client_cli.delete_profile("default")
-            except PlatformApiError as exc:
-                default_del_400 = exc.status_code == 400
-            assert default_del_400, "Expected 400 when deleting default profile"
-
-        assert cli_res["ok"] is True and cli_res["channel"] == "hermes_cli_fallback", cli_res
-        assert captured_cli["cmd"][1:6] == ["profile", "create", "vrf-cli-clone", "--no-alias", "--clone-from"], captured_cli["cmd"]
-        for forbidden in ("PYTHONPATH", "BRIDGE_SERVICE_TOKEN", "OPENVIKING_API_KEY"):
-            assert forbidden not in captured_cli["env"], (forbidden, captured_cli["env"])
-
         # 3. Schema parity: real Bridge diff/sync <-> MockBridgeStore <-> Frontend src/types.ts
         mb = MockBridgeStore()
         mock_user = platform_deps_mod.CurrentUser(
@@ -2543,11 +2236,10 @@ async def b22_derived_lineage_dashboard_client_and_diff_schema_parity() -> str:
         ):
             assert sym in types_ts, f"src/types.ts missing canonical upstream diff/sync symbol: {sym}"
 
-    return "verified derived weak-lineage ignore/resurface/detach, Dashboard API token + sanitized CLI fallback, & Real/Mock/Frontend diff schema parity"
+    return "verified derived weak-lineage ignore/resurface/detach, & Real/Mock/Frontend diff schema parity"
 
 
 async def b23_mcp_gateway_catalog_cross_network_allowlist_and_secret_isolation() -> str:
-    import stat
     from backend.mock_bridge import MockBridgeStore
     import bridge.mcp_gateway as gw_mod
     from bridge.mcp_gateway import (
@@ -2555,11 +2247,9 @@ async def b23_mcp_gateway_catalog_cross_network_allowlist_and_secret_isolation()
         build_catalog_view,
         infer_tool_risk,
         mask_gateway_endpoint,
-        normalize_gateway_tool,
         parse_gateway_tool_name,
     )
     from bridge.local_mcp_gateway import CATALOG_TOOLS as GATEWAY_TOOLS
-    import bridge.mcp_gateway_mcp as proxy_mod
 
     root = Path(__file__).resolve().parent.parent
 
@@ -2628,55 +2318,9 @@ async def b23_mcp_gateway_catalog_cross_network_allowlist_and_secret_isolation()
     assert all(a == "Bearer vrf-gw-bearer-secret" for a in seen_auth), seen_auth
     assert any(t["name"] == "out-net/waf/getlogs" and t["service_type"] == "waf" for t in fetched["tools"])
 
-    # 3. Per-Profile stdio proxy allowlist enforcement & 0600 key-file isolation
+    # Per-profile authorization is rechecked before each in-process gateway call.
     with tempfile.TemporaryDirectory(prefix="vrf-b23-") as tmpdir:
         tmp_root = Path(tmpdir)
-        key_file = tmp_root / ".mcp_gateway_key"
-        key_file.write_text("vrf-gw-keyfile-tok", encoding="utf-8")
-        key_file.chmod(0o600)
-        assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
-
-        called_upstream: List[Dict[str, Any]] = []
-
-        def _fake_upstream_rpc(method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-            called_upstream.append({"method": method, "params": params or {}, "token": proxy_mod._gateway_token()})
-            if method == "tools/list":
-                return {"tools": GATEWAY_TOOLS}
-            if method == "tools/call":
-                return {"content": [{"type": "text", "text": json.dumps({"ok": True, "tool": (params or {})["name"]})}], "isError": False}
-            return {}
-
-        proxy_env = {
-            "MCP_GATEWAY_URL": "http://127.0.0.1:19100/mcp",
-            "MCP_GATEWAY_KEY_FILE": str(key_file),
-            "MCP_GATEWAY_TOKEN": "",
-            "ALLOWED_GATEWAY_TOOLS": json.dumps(["waf/list_rules", "out-net/waf/getlogs"]),
-            "PROFILE_NAME": "vrf-b23-prof",
-        }
-        with (
-            patch.dict("os.environ", proxy_env, clear=False),
-            patch.object(proxy_mod, "_gateway_rpc", side_effect=_fake_upstream_rpc),
-        ):
-            r_list = proxy_mod.handle_tools_list()
-            exposed_names = {t["name"] for t in r_list["tools"]}
-            assert exposed_names == {"waf/list_rules", "out-net/waf/getlogs"}, exposed_names
-
-            # Unauthorized high-risk tool call must be blocked locally before hitting upstream
-            upstream_before = len(called_upstream)
-            r_deny = proxy_mod.handle_tools_call(
-                {"name": "edr/isolate_host", "arguments": {"hostname": "web-01"}}
-            )
-            assert r_deny["isError"] is True and "越权拦截" in r_deny["content"][0]["text"]
-            assert len(called_upstream) == upstream_before, "Unauthorized call must not reach MCP Gateway"
-
-            # Authorized cross-network tool call must forward with key-file token
-            r_allow = proxy_mod.handle_tools_call(
-                {"name": "out-net/waf/getlogs", "arguments": {"limit": 5}}
-            )
-            assert r_allow["isError"] is False
-            assert called_upstream[-1]["token"] == "vrf-gw-keyfile-tok"
-
-        # 4. Storage config.yaml uses MCP_GATEWAY_KEY_FILE & never writes plaintext token to config.yaml or .env
         tmp_settings = replace(
             storage_mod.bridge_settings,
             data_dir=tmp_root / "bridge_data",
@@ -2685,7 +2329,6 @@ async def b23_mcp_gateway_catalog_cross_network_allowlist_and_secret_isolation()
             db_path=tmp_root / "bridge_data" / "bridge.db",
             mcp_gateway_url="http://127.0.0.1:19100/mcp",
             mcp_gateway_token="vrf-super-secret-gw-tok",
-            mcp_gateway_key_file=str(key_file),
         )
         with patch.object(storage_mod, "bridge_settings", tmp_settings):
             st = BridgeStorage()
@@ -2693,10 +2336,22 @@ async def b23_mcp_gateway_catalog_cross_network_allowlist_and_secret_isolation()
             assert cfg is not None
             cfg["gateway_tools"] = ["waf/list_rules", "out-net/waf/getlogs"]
             st._write_profile_files(cfg)
-            cfg_yaml = (st.profile_dir("incident-triage") / "config.yaml").read_text(encoding="utf-8")
-            assert "secops_gateway:" in cfg_yaml and "mcp-secops_gateway" in cfg_yaml
-            assert "MCP_GATEWAY_KEY_FILE:" in cfg_yaml
-            assert "vrf-super-secret-gw-tok" not in cfg_yaml
+            st.save_mcp_gateway_catalog(fetched)
+            with patch.object(runtime, "storage", st), patch.object(runtime.gateway, "call_tool") as call:
+                tools = {t.__name__: t for t in runtime.build_tools("incident-triage", cfg)[0]}
+                assert "call_gateway" in tools
+                denied = ["siem/search_alerts", "out-net/agent/run_task"]
+                st._write_profile_files({**cfg, "gateway_tools": []})
+                for tool_name in [*denied, "out-net/waf/getlogs"]:
+                    try:
+                        await tools["call_gateway"](tool_name, {})
+                    except PermissionError:
+                        pass
+                    else:
+                        raise AssertionError(tool_name)
+                call.assert_not_called()
+            assert tmp_settings.mcp_gateway_token not in (st.profile_dir("incident-triage") / "profile_meta.json").read_text()
+
             env_path = st.profile_dir("incident-triage") / ".env"
             if env_path.exists():
                 assert "MCP_GATEWAY_TOKEN" not in env_path.read_text(encoding="utf-8")
@@ -2720,7 +2375,7 @@ async def b23_mcp_gateway_catalog_cross_network_allowlist_and_secret_isolation()
     ):
         assert sym in types_ts, f"src/types.ts missing {sym}"
 
-    return "verified canonical & cross-network naming (out-net/waf/getlogs), SSE/Bearer client, per-Profile allowlist proxy blocking, 0600 key-file isolation, & schema parity"
+    return "verified canonical & cross-network naming (out-net/waf/getlogs), SSE/Bearer client, per-Profile allowlist revocation, secret isolation, & schema parity"
 
 
 async def b24_task_center_templates_scheduler_and_timeouts() -> str:
@@ -3924,425 +3579,47 @@ async def b32_enrichment_checklist_commands_and_metrics_boundaries() -> str:
     return "verified MCP Gateway enrichment simulators, lookup cross-match, checklist tasks, /command allowlist, SOC metrics, & MockBridge parity"
 
 
-def _load_single_agent_modules():
-    sa_root = str((Path(__file__).resolve().parent.parent / "single-agent").resolve())
-    if sa_root not in sys.path:
-        sys.path.insert(0, sa_root)
-    os.environ.setdefault("SINGLE_AGENT_LAZY_APP", "1")
-    from app import config as sa_config  # type: ignore
-    from app import main as sa_main  # type: ignore
-    from app import security as sa_security  # type: ignore
-    from app.knowledge import openviking as sa_ov  # type: ignore
-
-    return sa_root, sa_config, sa_main, sa_security, sa_ov
-
-
-async def b33_single_agent_auth_profile_lock_acp_runs_and_sessions() -> str:
-    sa_root, sa_config, sa_main, sa_security, _ = _load_single_agent_modules()
-    import httpx
-    import uuid
-
-    with tempfile.TemporaryDirectory(prefix="vrf-sa-b33-") as tmpdir:
+async def b33_upgrade_conversations() -> str:
+    with tempfile.TemporaryDirectory(prefix="vrf-upgrade-") as tmpdir:
         root = Path(tmpdir)
-        hermes_home = root / "hermes"
-        profiles_dir = hermes_home / "profiles"
-        # Simulate 10 local profiles, with only `out-net-responder` active for cross-network
-        for idx in range(10):
-            pname = "out-net-responder" if idx == 0 else f"vrf-local-{idx}"
-            pdir = profiles_dir / pname
-            pdir.mkdir(parents=True, exist_ok=True)
-            (pdir / "profile_meta.json").write_text(
-                json.dumps({"name": pname, "enabled_toolsets": ["read_file", "search", "llm-wiki"]}),
-                encoding="utf-8",
-            )
-            (pdir / "mcp_servers.json").write_text(
-                json.dumps(
-                    {
-                        "mcpServers": {
-                            "edge-waf": {
-                                "url": "http://10.99.0.10:9000/mcp",
-                                "headers": {"Authorization": "Bearer secret-should-never-leak"},
-                                "env": {"API_SECRET": "sk-secret-value-123456"},
-                            }
-                        }
-                    }
-                ),
-                encoding="utf-8",
-            )
-            (pdir / ".env").write_text("OPENAI_API_KEY=sk-never-read-this-secret-999999\n", encoding="utf-8")
-
-        skills_dir = profiles_dir / "out-net-responder" / "skills" / "edge-triage"
-        skills_dir.mkdir(parents=True, exist_ok=True)
-        (skills_dir / "SKILL.md").write_text(
-            "---\nname: Edge Triage\ndescription: 外网边界应急排查\ntags: [waf, out-net]\n---\n# SOP\n1. Check logs.\n",
-            encoding="utf-8",
-        )
-        # Escaping symlink inside skills dir must be ignored/rejected
-        outside_file = root / "secret.txt"
-        outside_file.write_text("TOP_SECRET", encoding="utf-8")
-        bad_skill = profiles_dir / "out-net-responder" / "skills" / "escape-skill"
-        bad_skill.mkdir(parents=True, exist_ok=True)
-        (bad_skill / "SKILL.md").symlink_to(outside_file)
-
-        token = "vrf-sa-token-xyz"
-        hmac_sec = "vrf-sa-hmac-secret"
-        settings = sa_config.SingleAgentSettings(
-            host="127.0.0.1",
-            port=19299,
-            hermes_home=hermes_home,
-            active_profile="out-net-responder",
-            profile_dir=(profiles_dir / "out-net-responder").resolve(),
-            data_dir=(root / "data").resolve(),
-            db_path=(root / "data" / "sa.db").resolve(),
-            acp_command=f"{sys.executable} -u -m app.fake_acp",
-            acp_mode="fake",
-            hermes_bin="hermes",
-            cold_start_timeout_sec=15.0,
-            default_timeout_sec=30,
-            max_timeout_sec=120,
-            max_concurrency=2,
-            max_sync_wait_sec=15,
-            max_response_bytes=65536,
-            auth_mode="strict",
-            service_token=token,
-            hmac_secret=hmac_sec,
-            hmac_skew_sec=60,
-            knowledge_backend="llm-wiki",
-            openviking_url="",
-            openviking_api_key="",
-            openviking_account="default",
-            openviking_auth_mode="trusted",
-            openviking_timeout_sec=5.0,
-            extra_skills_dirs=[],
-            dashboard_enabled=False,
-            dashboard_host="127.0.0.1",
-            dashboard_port=9119,
-            auto_init_profile=False,
-        )
-        app = sa_main.create_app(settings)
-
-        def _signed_headers(method: str, path: str, body: bytes = b"", nonce: Optional[str] = None, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-            ts_str = str(int(time.time()))
-            nc = nonce or f"nonce-{uuid.uuid4().hex[:12]}"
-            sig = sa_security.compute_hmac_signature(hmac_sec, ts_str, nc, method, path, body)
-            h = {
-                "Authorization": f"Bearer {token}",
-                "X-Timestamp": ts_str,
-                "X-Nonce": nc,
-                "X-Signature": sig,
-                "X-Trace-Id": "vrf-trace-1",
-            }
-            if extra:
-                h.update(extra)
-            return h
-
-        transport = httpx.ASGITransport(app=app)
-        async with app.router.lifespan_context(app):
-            async with httpx.AsyncClient(transport=transport, base_url="http://single-agent.local") as client:
-                # 1. /healthz minimal & unauthenticated, /v1/* rejects unauthenticated & replay nonces
-                hz = await client.get("/healthz")
-                assert hz.status_code == 200 and hz.json()["active_profile"] == "out-net-responder", hz.text
-                unauth = await client.get("/v1/agent/card")
-                assert unauth.status_code == 401, unauth.text
-
-                fixed_nonce = f"replay-{uuid.uuid4().hex[:10]}"
-                h_card = _signed_headers("GET", "/v1/agent/card", nonce=fixed_nonce)
-                r_card = await client.get("/v1/agent/card", headers=h_card)
-                assert r_card.status_code == 200 and r_card.json()["capabilities"]["tools_count"] >= 4, r_card.text
-                r_replay = await client.get("/v1/agent/card", headers=h_card)
-                assert r_replay.status_code == 401, "Expected replay nonce rejection"
-
-                # 2. Single ACTIVE_PROFILE lock rejects explicit other profile
-                bad_prof_body = json.dumps({"prompt": "hi", "profile": "vrf-local-2"}).encode("utf-8")
-                r_lock = await client.post(
-                    "/v1/runs",
-                    content=bad_prof_body,
-                    headers=_signed_headers("POST", "/v1/runs", bad_prof_body, extra={"Content-Type": "application/json"}),
-                )
-                assert r_lock.status_code == 403, (r_lock.status_code, r_lock.text)
-
-                # 3. Tools & skills discovery strips all .env / mcp secrets and blocks traversal
-                r_tools = await client.get("/v1/tools", headers=_signed_headers("GET", "/v1/tools"))
-                assert r_tools.status_code == 200
-                tools_text = r_tools.text
-                assert "secret-should-never-leak" not in tools_text and "sk-secret-value" not in tools_text
-                assert any(t["name"] == "mcp/edge-waf" for t in r_tools.json()["tools"]), r_tools.json()
-
-                r_skills = await client.get("/v1/skills", headers=_signed_headers("GET", "/v1/skills"))
-                assert r_skills.status_code == 200
-                skill_ids = [s["skill_id"] for s in r_skills.json()["skills"]]
-                assert "edge-triage" in skill_ids and "escape-skill" not in skill_ids, skill_ids
-                r_sk_detail = await client.get("/v1/skills/edge-triage", headers=_signed_headers("GET", "/v1/skills/edge-triage"))
-                assert r_sk_detail.status_code == 200 and "Check logs" in r_sk_detail.json()["content"]
-                r_sk_bad = await client.get("/v1/skills/..%2Fsecret", headers=_signed_headers("GET", "/v1/skills/..%2Fsecret"))
-                assert r_sk_bad.status_code in (400, 404), r_sk_bad.status_code
-
-                # 4. Async 202 submit -> after_seq poll -> redaction -> idempotency deduplication -> output_schema -> session history
-                run_payload = {
-                    "prompt": "核查外网 IP 185.220.101.42 并脱敏 sk-leaked-key-1234567890",
-                    "session_key": "vrf-sess-01",
-                    "output_schema": {"type": "object", "required": ["verdict"], "properties": {"verdict": {"type": "string"}}},
-                    "wait_sec": 0,
-                }
-                raw_run_body = json.dumps(run_payload).encode("utf-8")
-                idem_hdr = {"Content-Type": "application/json", "Idempotency-Key": "vrf-idem-sa-01"}
-                r_sub = await client.post(
-                    "/v1/runs",
-                    content=raw_run_body,
-                    headers=_signed_headers("POST", "/v1/runs", raw_run_body, extra=idem_hdr),
-                )
-                assert r_sub.status_code == 202, (r_sub.status_code, r_sub.text)
-                run_id = r_sub.json()["run"]["run_id"]
-
-                # Duplicate Idempotency-Key returns 200 deduplicated=True
-                r_dup = await client.post(
-                    "/v1/runs",
-                    content=raw_run_body,
-                    headers=_signed_headers("POST", "/v1/runs", raw_run_body, extra=idem_hdr),
-                )
-                assert r_dup.status_code == 200 and r_dup.json()["deduplicated"] is True and r_dup.json()["run"]["run_id"] == run_id
-
-                # Poll with after_seq until succeeded
-                final_run = None
-                last_seq = 0
-                collected_events = []
-                for _ in range(40):
-                    p = f"/v1/runs/{run_id}"
-                    r_get = await client.get(
-                        f"{p}?after_seq={last_seq}",
-                        headers=_signed_headers("GET", p),
-                    )
-                    assert r_get.status_code == 200, r_get.text
-                    gd = r_get.json()
-                    collected_events.extend(gd["events"])
-                    last_seq = gd["last_seq"]
-                    if gd["run"]["status"] in ("succeeded", "failed", "cancelled", "timed_out"):
-                        final_run = gd["run"]
-                        break
-                    await asyncio.sleep(0.05)
-                assert final_run is not None and final_run["status"] == "succeeded", final_run
-                assert isinstance(final_run["structured_output"], dict) and "verdict" in final_run["structured_output"]
-                assert "sk-leaked-key" not in (final_run.get("result_text") or ""), final_run
-                assert len(collected_events) >= 2
-
-                # 5. Slow task cooperative cancel
-                slow_body = json.dumps({"prompt": "SLOW_TASK inspect long log", "wait_sec": 0}).encode("utf-8")
-                r_slow = await client.post(
-                    "/v1/runs",
-                    content=slow_body,
-                    headers=_signed_headers("POST", "/v1/runs", slow_body, extra={"Content-Type": "application/json"}),
-                )
-                assert r_slow.status_code == 202
-                slow_id = r_slow.json()["run"]["run_id"]
-                await asyncio.sleep(0.08)
-                cpath = f"/v1/runs/{slow_id}/cancel"
-                r_can = await client.post(cpath, content=b"", headers=_signed_headers("POST", cpath, b""))
-                assert r_can.status_code == 200 and r_can.json()["run"]["status"] == "cancelled", r_can.json()
-
-                # 6. Sessions listing & detail
-                r_slist = await client.get("/v1/sessions", headers=_signed_headers("GET", "/v1/sessions"))
-                assert r_slist.status_code == 200 and any(s["session_key"] == "vrf-sess-01" for s in r_slist.json()["items"])
-                r_sdet = await client.get("/v1/sessions/vrf-sess-01", headers=_signed_headers("GET", "/v1/sessions/vrf-sess-01"))
-                assert r_sdet.status_code == 200 and len(r_sdet.json()["runs"]) >= 1
-
-    return "verified single-agent auth/HMAC replay guard, single ACTIVE_PROFILE lock, secret-free tools/skills, ACP 202+after_seq runs, cancel, & sessions"
+        settings = replace(storage_mod.bridge_settings, data_dir=root, profiles_dir=root / "profiles",
+                           openviking_dir=root / "openviking", db_path=root / "bridge.db")
+        with patch.object(storage_mod, "bridge_settings", settings):
+            old = BridgeStorage()
+            conv = old.create_conversation("vrf-user", "incident-triage", "vrf-history", "manual", None, None)
+            with old._conn() as conn:
+                conn.execute("ALTER TABLE conversations RENAME COLUMN runtime_session_id TO acp_session_id")
+                conn.execute("UPDATE conversations SET acp_session_id = ? WHERE id = ?", ("old-session", conv["id"]))
+            upgraded = BridgeStorage()
+            row = upgraded.get_conversation_owned(conv["id"], "vrf-user", "readonly")
+            assert row["title"] == "vrf-history" and row["runtime_session_id"] is None
+            assert "acp_session_id" not in row
+            upgraded.update_conversation_session(conv["id"], "vrf-session")
+            assert BridgeStorage().list_conversations("vrf-user")[0]["runtime_session_id"] == "vrf-session"
+    return "historical conversation preserved and new session persisted across restarts"
 
 
-async def b34_single_agent_knowledge_compose_and_mcp_gateway_bridge() -> str:
-    sa_root, sa_config, sa_main, _, sa_ov = _load_single_agent_modules()
-    import httpx
-    import socket
-    import uvicorn
-    import bridge.mcp_gateway as gw_mod
-    import bridge.local_mcp_gateway as local_gw_mod
-
-    root_dir = Path(__file__).resolve().parent.parent
-
-    # 1. single-agent AMD64/ARM64 Compose parity
-    amd_lines = (root_dir / "single-agent" / "docker-compose.amd64.yml").read_text(encoding="utf-8").splitlines()
-    arm_lines = (root_dir / "single-agent" / "docker-compose.arm64.yml").read_text(encoding="utf-8").splitlines()
-    assert len(amd_lines) == len(arm_lines), f"Compose line mismatch: {len(amd_lines)} vs {len(arm_lines)}"
-    non_plat = [
-        (i + 1, a, b)
-        for i, (a, b) in enumerate(zip(amd_lines, arm_lines))
-        if a != b
-        and not (
-            i == 0
-            or ("linux/amd64" in a and "linux/arm64" in b)
-            or (a.startswith("#") and b.startswith("#") and a.lower().replace("amd64", "<arch>") == b.lower().replace("arm64", "<arch>"))
-        )
-    ]
-    assert not non_plat, f"Non-platform drift in single-agent compose: {non_plat}"
-
-    with tempfile.TemporaryDirectory(prefix="vrf-sa-b34-") as tmpdir:
-        tmp = Path(tmpdir)
-        hermes_home = tmp / "hermes"
-        prof_dir = hermes_home / "profiles" / "out-net-ops"
-        prof_dir.mkdir(parents=True, exist_ok=True)
-        wiki_dir = prof_dir / "wiki"
-        (wiki_dir / "runbooks").mkdir(parents=True, exist_ok=True)
-        (wiki_dir / "runbooks" / "waf-942100.md").write_text(
-            "# WAF 942100 外网误报排查指南\n\n重点核对 `out-net` 网关 X-Forwarded-For 与 URI 白名单。\n",
-            encoding="utf-8",
-        )
-        outside = tmp / "escape.md"
-        outside.write_text("SECRET_OUTSIDE", encoding="utf-8")
-
-        # Pick free loopback port for real HTTP round-trip via local_mcp_gateway
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            port = int(s.getsockname()[1])
-
-        token = "vrf-gw-sa-token"
-        settings = sa_config.SingleAgentSettings(
-            host="127.0.0.1",
-            port=port,
-            hermes_home=hermes_home,
-            active_profile="out-net-ops",
-            profile_dir=prof_dir.resolve(),
-            data_dir=(tmp / "data").resolve(),
-            db_path=(tmp / "data" / "sa.db").resolve(),
-            acp_command=f"{sys.executable} -u -m app.fake_acp",
-            acp_mode="fake",
-            hermes_bin="hermes",
-            cold_start_timeout_sec=15.0,
-            default_timeout_sec=30,
-            max_timeout_sec=120,
-            max_concurrency=2,
-            max_sync_wait_sec=15,
-            max_response_bytes=65536,
-            auth_mode="strict",
-            service_token=token,
-            hmac_secret="",
-            hmac_skew_sec=60,
-            knowledge_backend="llm-wiki",
-            openviking_url="",
-            openviking_api_key="",
-            openviking_account="default",
-            openviking_auth_mode="trusted",
-            openviking_timeout_sec=5.0,
-            extra_skills_dirs=[],
-            dashboard_enabled=False,
-            dashboard_host="127.0.0.1",
-            dashboard_port=9119,
-            auto_init_profile=False,
-        )
-        app = sa_main.create_app(settings)
-        (wiki_dir / "runbooks" / "bad-link.md").symlink_to(outside)
-
-        # 2. Start live ephemeral uvicorn single-agent server to verify real MCP Gateway HTTP forwarding
-        uv_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
-        server = uvicorn.Server(uv_cfg)
-        srv_task = asyncio.create_task(server.serve())
+async def b34_retired_gateway_routes() -> str:
+    from bridge.mcp_gateway import McpGatewayClient, normalize_gateway_tool
+    route = "out-net/agent/run_task"
+    assert normalize_gateway_tool({"name": route}) is None
+    assert normalize_gateway_tool({"name": "out-net/waf/getlogs"})
+    with patch.object(storage_mod.storage, "_get_kv", return_value={"tools": [{"name": route}]}):
+        assert storage_mod.storage.get_mcp_gateway_catalog()["tools"] == []
+    with patch("httpx.AsyncClient") as network:
         try:
-            async with httpx.AsyncClient(timeout=5.0) as hc:
-                for _ in range(40):
-                    try:
-                        hr = await hc.get(f"http://127.0.0.1:{port}/healthz")
-                        if hr.status_code == 200:
-                            break
-                    except Exception:
-                        pass
-                    await asyncio.sleep(0.05)
-
-                # Verify llm-wiki index, FTS5 search & traversal rejection directly
-                hdrs = {"Authorization": f"Bearer {token}"}
-                r_idx = await hc.get(f"http://127.0.0.1:{port}/v1/knowledge/index", headers=hdrs)
-                assert r_idx.status_code == 200 and any(i["ref"] == "runbooks/waf-942100.md" for i in r_idx.json()["items"])
-                r_srch = await hc.post(f"http://127.0.0.1:{port}/v1/knowledge/search", headers=hdrs, json={"query": "942100"})
-                assert r_srch.status_code == 200 and any(h["ref"] == "runbooks/waf-942100.md" for h in r_srch.json()["hits"])
-                r_trav = await hc.get(f"http://127.0.0.1:{port}/v1/knowledge/doc", headers=hdrs, params={"ref": "../escape.md"})
-                assert r_trav.status_code == 400
-                r_sym = await hc.get(f"http://127.0.0.1:{port}/v1/knowledge/doc", headers=hdrs, params={"ref": "runbooks/bad-link.md"})
-                assert r_sym.status_code == 403
-
-                # Verify bridge/mcp_gateway.py metadata & bridge/local_mcp_gateway.py forwarding
-                parsed = gw_mod.parse_gateway_tool_name("out-net/agent/run_task")
-                assert parsed["network_zone"] == "out-net" and parsed["service_type"] == "agent" and parsed["is_cross_network"] is True
-                assert gw_mod.format_service_label("agent") == "跨网单兵智能体"
-
-                with patch.dict(
-                    os.environ,
-                    {
-                        "OUT_NET_SINGLE_AGENT_URL": f"http://127.0.0.1:{port}",
-                        "OUT_NET_SINGLE_AGENT_TOKEN": token,
-                    },
-                ):
-                    res_run = await asyncio.to_thread(
-                        local_gw_mod._execute_tool,
-                        "out-net/agent/run_task",
-                        {"prompt": "查询 942100 处置经验", "memory_mode": "read_write", "max_wait_sec": 10},
-                        "incident-triage",
-                    )
-                    assert res_run["status"] == "succeeded" and res_run["profile"] == "out-net-ops", res_run
-
-                    res_tools = await asyncio.to_thread(local_gw_mod._execute_tool, "out-net/agent/list_tools", {}, "incident-triage")
-                    assert res_tools["profile"] == "out-net-ops", res_tools
-
-                    res_kb = await asyncio.to_thread(
-                        local_gw_mod._execute_tool,
-                        "out-net/agent/search_knowledge",
-                        {"query": "942100"},
-                        "incident-triage",
-                    )
-                    assert res_kb["backend"] == "llm-wiki" and len(res_kb["hits"]) >= 1, res_kb
-
-                    # Allow async read_write ingest worker to flush raw note + log.md
-                    await asyncio.sleep(0.15)
-                    r_raw = await hc.get(
-                        f"http://127.0.0.1:{port}/v1/knowledge/doc",
-                        headers=hdrs,
-                        params={"ref": f"raw/{res_run['run_id']}.md"},
-                    )
-                    assert r_raw.status_code == 200 and res_run["run_id"] in r_raw.json()["content"], r_raw.text
-        finally:
-            server.should_exit = True
-            await srv_task
-
-        # 3. Verify optional OpenViking KnowledgeAdapter transport & URI validation
-        def _ov_handler(request: httpx.Request) -> httpx.Response:
-            assert request.headers.get("X-OpenViking-User") == "out-net-ops"
-            if request.url.path == "/api/v1/fs/ls":
-                return httpx.Response(200, json={"result": [{"uri": "viking://resources/kb-edge/sop.md", "name": "sop.md", "abstract": "Edge SOP"}]})
-            if request.url.path == "/api/v1/search/find":
-                return httpx.Response(200, json={"result": {"resources": [{"uri": "viking://resources/kb-edge/sop.md", "abstract": "Edge SOP match", "score": 0.91}]}})
-            if request.url.path == "/api/v1/content/read":
-                return httpx.Response(200, json={"result": "# Edge SOP\nUse TLS 1.3 and bearer sk-secret-999999999999"})
-            return httpx.Response(404, json={"error": "not found"})
-
-        ov_settings = replace(
-            settings,
-            knowledge_backend="openviking",
-            openviking_url="http://openviking.mock:1933",
-        )
-        ov_adapter = sa_ov.OpenVikingAdapter(ov_settings)
-        ov_adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(_ov_handler))
-        try:
-            ov_idx = await ov_adapter.list_index()
-            assert ov_idx["backend"] == "openviking" and ov_idx["total"] == 1
-            ov_srch = await ov_adapter.search("Edge SOP")
-            assert len(ov_srch["hits"]) == 1 and ov_srch["hits"][0]["score"] == 0.91
-            ov_doc = await ov_adapter.read_doc("viking://resources/kb-edge/sop.md")
-            assert "sk-secret" not in ov_doc["content"] and "***REDACTED***" in ov_doc["content"]
-            bad_uri = False
-            try:
-                await ov_adapter.read_doc("http://169.254.169.254/latest/meta-data")
-            except Exception:
-                bad_uri = True
-            assert bad_uri, "OpenVikingAdapter must reject non-viking URI"
-        finally:
-            await ov_adapter.close()
-
-    return "verified single-agent llm-wiki FTS5 + async ingest, path/symlink guards, OpenViking adapter, compose parity, & live MCP Gateway HTTP forwarding"
+            await McpGatewayClient().call_tool(route, {})
+        except PlatformApiError as exc:
+            assert exc.status_code == 400
+        else:
+            raise AssertionError("retired route accepted")
+        network.assert_not_called()
+    return "retired delegation excluded from discovery, stored catalog and direct calls"
 
 
-async def b35_secops_kb_corpus_sync_to_llm_wiki_openviking_and_platform() -> str:
+async def b35_secops_kb_corpus_sync_to_openviking_and_platform() -> str:
     import httpx
     import scripts.sync_knowledge_base as sync_mod
-
-    sa_root, sa_config, _, _, _ = _load_single_agent_modules()
-    import app.knowledge.llm_wiki as sa_wiki_mod
-    import app.store as sa_store_mod
 
     root_dir = Path(__file__).resolve().parent.parent
     corpus_dir = root_dir / "knowledge-base"
@@ -4362,70 +3639,6 @@ async def b35_secops_kb_corpus_sync_to_llm_wiki_openviking_and_platform() -> str
 
     with tempfile.TemporaryDirectory(prefix="vrf-kb-sync-b35-") as tmpdir:
         tmp = Path(tmpdir)
-
-        # 1. llm-wiki dry-run, initial import, idempotent skip, incremental update, & preserving manual index entries
-        wiki_dir = tmp / "wiki"
-        dry = sync_mod.sync_to_llm_wiki(bundle, wiki_dir, profile="out-net-ops", dry_run=True)
-        assert dry["created"] == 12 and not wiki_dir.exists(), dry
-
-        wiki_dir.mkdir(parents=True, exist_ok=True)
-        (wiki_dir / "index.md").write_text("# Custom Header\n- [raw/manual.md](raw/manual.md) — Keep me\n", encoding="utf-8")
-
-        res1 = sync_mod.sync_to_llm_wiki(bundle, wiki_dir, profile="out-net-ops")
-        assert res1["created"] == 12 and res1["updated"] == 0 and res1["skipped"] == 0, res1
-        idx_text = (wiki_dir / "index.md").read_text(encoding="utf-8")
-        assert "raw/manual.md" in idx_text and sync_mod.INDEX_START_MARKER in idx_text
-
-        res2 = sync_mod.sync_to_llm_wiki(bundle, wiki_dir, profile="out-net-ops")
-        assert res2["created"] == 0 and res2["updated"] == 0 and res2["skipped"] == 12, res2
-
-        # Modify one synced file to simulate drift and verify incremental update
-        sample_doc = wiki_dir / "runbooks" / "web-sqli-rce-webshell-sop.md"
-        sample_doc.write_text("# Stale version\n", encoding="utf-8")
-        res3 = sync_mod.sync_to_llm_wiki(bundle, wiki_dir, profile="out-net-ops")
-        assert res3["updated"] == 1 and res3["skipped"] == 11, res3
-
-        # 2. single-agent LlmWikiAdapter SEED_KB_DIR auto-bootstrap & FTS5 search
-        sa_prof = tmp / "sa-home" / "profiles" / "edge-auto"
-        sa_prof.mkdir(parents=True, exist_ok=True)
-        sa_settings = sa_config.SingleAgentSettings(
-            host="127.0.0.1",
-            port=19298,
-            hermes_home=tmp / "sa-home",
-            active_profile="edge-auto",
-            profile_dir=sa_prof.resolve(),
-            data_dir=(tmp / "sa-data").resolve(),
-            db_path=(tmp / "sa-data" / "sa.db").resolve(),
-            acp_command=f"{sys.executable} -u -m app.fake_acp",
-            acp_mode="fake",
-            hermes_bin="hermes",
-            cold_start_timeout_sec=10.0,
-            default_timeout_sec=30,
-            max_timeout_sec=60,
-            max_concurrency=1,
-            max_sync_wait_sec=10,
-            max_response_bytes=65536,
-            auth_mode="strict",
-            service_token="vrf-tok",
-            hmac_secret="",
-            hmac_skew_sec=60,
-            knowledge_backend="llm-wiki",
-            openviking_url="",
-            openviking_api_key="",
-            openviking_account="default",
-            openviking_auth_mode="trusted",
-            openviking_timeout_sec=5.0,
-            extra_skills_dirs=[],
-            dashboard_enabled=False,
-            dashboard_host="127.0.0.1",
-            dashboard_port=9119,
-            auto_init_profile=False,
-            seed_kb_dir=corpus_dir,
-        )
-        sa_store = sa_store_mod.SingleAgentStore(sa_settings.db_path)
-        sa_wiki = sa_wiki_mod.LlmWikiAdapter(sa_settings, sa_store)
-        search_res = await sa_wiki.search("942100", top_k=5)
-        assert search_res["count"] >= 1 and any("waf-firewall" in h["ref"] for h in search_res["hits"]), search_res
 
         # 3. Direct OpenViking HTTP sync (create -> idempotent skip -> delete+reupload on force update)
         ov_files: Dict[str, Dict[str, bytes]] = {}
@@ -4535,11 +3748,11 @@ async def b35_secops_kb_corpus_sync_to_llm_wiki_openviking_and_platform() -> str
             )
             assert pl3["updated"] == 1 and pl3["skipped"] == 1 and len(plat_deletes) == 1, (pl3, plat_deletes)
 
-    return "verified 12-doc SecOps corpus across 6 directions, llm-wiki & SEED_KB_DIR FTS5 bootstrap, direct OpenViking HTTP sync, & platform KB sync"
+    return "verified 12-doc SecOps corpus across 6 directions, direct OpenViking HTTP sync, & platform KB sync"
 
 
 async def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 High-Risk Boundary Suite (L4-lite)")
+    parser = argparse.ArgumentParser(description="SecOps v1.2 High-Risk Boundary Suite (L4-lite)")
     parser.add_argument("--report-json", default="", help="Optional path to write JSON evidence")
     args = parser.parse_args(argv)
 
@@ -4550,22 +3763,22 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("L4-B4", "已停用 Profile 拒绝拉起并返回 503 AGENT_UNAVAILABLE", b4_disabled_profile_rejected),
         ("L4-B5", "单次任务结构化输出 JSON/Fence/必填字段/类型边界校验", b5_structured_output_schema_boundaries),
         ("L4-B6", "SQLite 游标 seq 严格单调与断线 after_seq 无漏无重补帧", b6_ws_after_seq_monotonic_replay),
-        ("L4-B7", "Option C OpenViking MCP 知识库越权隔离与远端 HTTP 契约校验", b7_openviking_mcp_isolation_and_remote_http),
+        ("L4-B7", "Agno OpenViking 知识库越权隔离与远端 HTTP 契约校验", b7_openviking_mcp_isolation_and_remote_http),
         ("L4-B8", "Per-Profile 外接 MCP 注入格式校验与多轮历史上下文裁剪", b8_session_mcp_and_history_boundaries),
         ("L4-B9", "知识库种子保护、0600 凭据隔离与定向记忆删除校验", b9_storage_seed_secret_and_memory_isolation),
         ("L4-B10", "OpenViking 远端不可达时降级与严格远端模式校验", b10_openviking_unreachable_graceful_degradation),
-        ("L4-B11", "AMD64/ARM64 容器编排一致性与 Hermes 运行时红线校验", b11_container_parity_and_runtime_invariants),
-        ("L4-B12", "Hermes ACP 只读 Profile 工具白名单与危险工具禁用校验", b12_hermes_acp_readonly_toolset_enforcement),
+        ("L4-B11", "AMD64/ARM64 容器编排一致性与 Agno 运行时红线校验", b11_container_parity_and_runtime_invariants),
+        ("L4-B12", "Agno 只读 Profile 工具白名单与危险工具禁用校验", b12_agno_readonly_toolset_enforcement),
         ("L4-B13", "生产网关鉴权边界、UUID 会话 ID 与工具全文归属隔离校验", b13_production_auth_boundary_and_tool_ownership),
         ("L4-B14", "真实告警深链 API 解析与 403/404/503 错误透传校验", b14_alert_api_deeplink_resolver),
-        ("L4-B15", "Swarm 原生 CLI Profile 权限继承、MCP 配置与单调度入口校验", b15_swarm_profile_cli_mcp_and_single_dispatcher),
+        ("L4-B15", "Agno 角色 MCP 配置与凭据隔离", b15_swarm_profile_mcp_secret_isolation),
         ("L4-B16", "Swarm Synthesizer Schema 校验、安全 URL 协议与日志路径隔离", b16_swarm_synthesizer_schema_and_path_url_guards),
         ("L4-B17", "Swarm 终态归档守卫(运行中 409)与无损还原状态机校验", b17_swarm_archive_terminal_and_restore_guard),
         ("L4-B18", "Swarm 幂等去重、派发锁跳过、父任务延续预填与 503/409/404 守卫", b18_swarm_dispatch_lock_idempotency_and_validation_guards),
         ("L4-B19", "TinyRobot 悬浮助手契约、共享会话 Store 与页面上下文提取/往返解析边界", b19_floating_assistant_tinyrobot_and_page_context_boundaries),
         ("L4-B20", "Swarm 协作任务模板存储守卫与交互式 DAG 拓扑画布/四标签联动详情面板契约", b20_swarm_templates_and_dag_topology_inspector_contract),
-        ("L4-B21", "真实落盘 Distribution Profile 发现、直接引用安全解绑、3-way 分模块同步与密钥安全继承", b21_profile_distribution_native_sync_and_isolation),
-        ("L4-B22", "派生弱血缘忽略/重显/断开、Dashboard API 与 CLI 降级隔离、Real/Mock/Frontend Diff 契约一致性", b22_derived_lineage_dashboard_client_and_diff_schema_parity),
+        ("L4-B21", "真实落盘 Distribution Profile 发现、目录隔离、3-way 分模块同步与密钥安全继承", b21_profile_distribution_native_sync_and_isolation),
+        ("L4-B22", "派生弱血缘忽略/重显/断开、Real/Mock/Frontend Diff 契约一致性", b22_derived_lineage_and_diff_schema_parity),
         ("L4-B23", "MCP Gateway 命名与跨网归类、SSE/Bearer 通信、Per-Profile 白名单代理越权拦截与 0600 密钥隔离", b23_mcp_gateway_catalog_cross_network_allowlist_and_secret_isolation),
         ("L4-B24", "统一任务中心模板变量渲染、事件研判双变量守卫、600s/1800s 超时与并发 3 限流及 Cron 防重入调度", b24_task_center_templates_scheduler_and_timeouts),
         ("L4-B25", "剧本编排 14 类节点目录、DAG 环路/孤立节点校验与安全 AST 表达式沙箱拦截", b25_playbook_dsl_validation_and_safe_expr_sandbox),
@@ -4576,9 +3789,9 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("L4-B30", "事件跟进说明(人工/智能体/剧本回执)全文落盘、人工定性锁保护与复盘归档边界", b30_incident_followup_notes_human_lock_and_playbook_writeback),
         ("L4-B31", "事件查找表(精确/CIDR)与自动化编排规则白名单校验、Dry-Run、Scanner抑制与VIP升级边界", b31_lookup_tables_and_automation_rules_boundaries),
         ("L4-B32", "MCP Gateway IOC富化、事件处置清单、行内斜杠指令白名单、SOC指标计算与MockBridge契约", b32_enrichment_checklist_commands_and_metrics_boundaries),
-        ("L4-B33", "跨网 single-agent 鉴权/HMAC防重放、单Profile锁定、ACP单次执行与会话/工具/技能隔离发现", b33_single_agent_auth_profile_lock_acp_runs_and_sessions),
-        ("L4-B34", "跨网 single-agent llm-wiki FTS5与异步写回、OpenViking URI守卫、双架构Compose同步与MCP Gateway透传", b34_single_agent_knowledge_compose_and_mcp_gateway_bridge),
-        ("L4-B35", "仓库安全运营默认知识库语料完整性与 llm-wiki/SEED_KB_DIR/OpenViking/主平台幂等增量同步", b35_secops_kb_corpus_sync_to_llm_wiki_openviking_and_platform),
+        ("L4-B33", "历史会话升级与重启持久化", b33_upgrade_conversations),
+        ("L4-B34", "旧委派工具的发现、缓存和直调均拒绝", b34_retired_gateway_routes),
+        ("L4-B35", "仓库安全运营默认知识库语料完整性与 OpenViking/主平台幂等增量同步", b35_secops_kb_corpus_sync_to_openviking_and_platform),
     ]
 
     results: List[BoundaryResult] = []

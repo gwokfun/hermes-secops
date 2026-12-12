@@ -3,7 +3,6 @@ id: soc-ransomware-phishing-mining-containment
 title: 勒索软件、钓鱼邮件与挖矿/容器逃逸应急遏制 SOP
 direction: 01-incident-response
 kb_id: kb-soc-runbooks
-wiki_path: runbooks/ransomware-and-mining-containment-sop.md
 version: "1.0"
 tags:
   - ransomware

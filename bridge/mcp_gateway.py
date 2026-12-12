@@ -25,7 +25,7 @@ from bridge.config import BridgeSettings, bridge_settings
 
 logger = logging.getLogger("secops.bridge.mcp_gateway")
 
-TOOL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$")
+TOOL_NAME_RE = re.compile(r"^(?!out-net/agent/)[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$")
 
 SERVICE_TYPE_META: Dict[str, Dict[str, str]] = {
     "waf": {
@@ -71,10 +71,6 @@ SERVICE_TYPE_META: Dict[str, Dict[str, str]] = {
     "incident": {
         "label": "安全事件中心",
         "description": "原生安全事件与告警读写、IOC 证据沉淀及研判结论（Verdict）回写",
-    },
-    "agent": {
-        "label": "跨网单兵智能体",
-        "description": "经由 MCP Gateway 跨网委派隔离区 single-agent 执行单次任务与工具/技能/知识检索",
     },
     "general": {
         "label": "通用平台工具",
@@ -322,7 +318,7 @@ class McpGatewayClient:
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "hermes-secops-bridge", "version": "1.2.0"},
+                "clientInfo": {"name": "secops-bridge", "version": "1.2.0"},
             },
         }
         r_init = await client.post(url, headers=self._headers(profile_name=profile_name), json=init_payload)

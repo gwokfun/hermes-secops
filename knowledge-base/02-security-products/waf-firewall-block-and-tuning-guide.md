@@ -3,7 +3,6 @@ id: ops-waf-firewall-block-and-tuning
 title: WAF 精准调优、防火墙封禁解封与跨网隔离区运维手册
 direction: 02-security-products
 kb_id: kb-sec-products
-wiki_path: runbooks/waf-firewall-block-and-tuning-guide.md
 version: "1.0"
 tags:
   - waf
@@ -36,11 +35,8 @@ tags:
 ### 解封与回滚流程
 - 收到业务误封申诉后，核查原始封禁工单与命中证据；确认误封后立即移除黑名单并同步补充至合法业务白名单查找表。
 
-## 3. 跨网网关与隔离区（Out-Net / DMZ）单兵节点运维约定
-在主平台与隔离区（如 `out-net`）之间通过 MCP Gateway 或 `single-agent` 跨网联动时，遵守以下边界：
-1. **短连接与异步轮询**：跨网 HTTP 接口必须遵守网关超时约束（单次请求 ≤ 30s），耗时排查任务统一采用「提交返回 `202 Accepted` + `after_seq` 增量轮询」模式，禁止依赖跨网长连接 WebSocket。
-2. **单 Profile 最小权限锁定**：隔离区 `single-agent` 仅允许锁定单一激活 Profile 对外提供服务；日常工具只读排查默认开放，涉及防火墙阻断、WAF 策略写入等变更类动作必须走双人复核或显式变更单。
-3. **排障速查**：
-   - 返回 `401 UNAUTHORIZED`：核查跨网 Bearer Token、时钟偏差（HMAC 模式默认允许 ±60s）与 Nonce 是否重复。
-   - 返回 `403 FORBIDDEN`：核查请求参数是否试图切换非当前锁定 Profile 或触发路径越界保护。
-   - 返回 `503/504`：核查隔离区本地 ACP 进程健康（`/healthz`）与跨网网关 ACL 放通状态。
+## 3. 隔离区网关运维
+
+1. 仅向需要查询 WAF 日志的角色授予对应的只读工具。策略变更按组织审批流程处理。
+2. 返回 401 时核查网关凭据，403 时核查角色授权。出现 503 或 504 时检查网关及上游服务健康状态。
+3. 记录查询范围和工单编号，跨网结果按数据分级要求脱敏。

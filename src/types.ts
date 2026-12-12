@@ -60,7 +60,7 @@ export interface McpServerItem {
   id: string;
   name: string;
   category: string;
-  transport: 'http' | 'stdio';
+  transport: 'http' | 'sse';
   target: string;
   status: 'connected' | 'error';
   secret_configured: boolean;
@@ -120,8 +120,6 @@ export interface NativeProfileItem {
   slug: string;
   source_scope:
     | 'catalog_distribution'
-    | 'hermes_home_default'
-    | 'hermes_home_profiles'
     | 'bridge_profiles_dir'
     | 'platform_profiles';
   category: string;
@@ -576,7 +574,7 @@ export interface PermissionLogItem {
   user_id: string;
   tool_name: string;
   args_summary: string;
-  decision: 'yolo_auto_allow';
+  decision: 'tool_invoked';
   risk_level: 'low' | 'medium' | 'high';
   timestamp: string;
 }

@@ -3,7 +3,6 @@ id: ops-siem-log-schema-and-detection-governance
 title: SIEM 核心日志字段字典、常用检索范式与检测规则治理
 direction: 02-security-products
 kb_id: kb-sec-products
-wiki_path: runbooks/siem-log-schema-and-detection-governance.md
 version: "1.0"
 tags:
   - siem

@@ -1,5 +1,5 @@
 """
-Hermes Profile Distribution Catalog Loader & Per-Module 3-Way Diff / Sync Engine.
+Agno Profile Distribution Catalog Loader & Per-Module 3-Way Diff / Sync Engine.
 
 Implements Option 3 (Distribution + Manual Per-Module Diff Synchronization):
 - Reads static repo Distribution packages from `profiles_catalog/<slug>/`

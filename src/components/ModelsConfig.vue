@@ -42,7 +42,7 @@ const runtimeMeta = ref({
   rss: 0,
   max_processes: 6,
   idle_timeout_min: 15,
-  hermes_version: 'Agno',
+  runtime_version: 'Agno',
   openviking_mode: 'embedded',
   openviking_status: 'embedded',
 });
@@ -87,7 +87,7 @@ async function loadAll() {
       rss: Number((procRes as { shared_rss_mb?: number }).shared_rss_mb || 0),
       max_processes: procRes.max_processes,
       idle_timeout_min: procRes.idle_timeout_min,
-      hermes_version: procRes.hermes_version,
+      runtime_version: procRes.runtime_version,
       openviking_mode: procRes.openviking?.mode || 'embedded',
       openviking_status: procRes.openviking?.status || 'embedded',
     };
@@ -174,7 +174,7 @@ onMounted(() => {
     >
       <div>
         <h1 class="text-[16px] font-semibold">
-          模型凭据与 Runtime 运维中心（{{ runtimeMeta.hermes_version }}）
+          模型凭据与 Runtime 运维中心（{{ runtimeMeta.runtime_version }}）
         </h1>
         <p class="text-[12.5px] text-slate-500 dark:text-slate-400 mt-0.5">
           模型凭据只写不回显（落各 Profile 600 权限 .env）；统一观测 Runtime 容器 共享运行时、Git 快照与工具调用审计。
@@ -282,7 +282,7 @@ onMounted(() => {
         </div>
       </div>
 
-      <!-- Tab 2: ACP Process Pool -->
+      <!-- Tab 2: Agno runtime -->
       <div v-else-if="activeTab === 'runtime'" class="max-w-6xl mx-auto space-y-4">
         <div class="grid grid-cols-1 sm:grid-cols-4 gap-3.5">
           <div class="rounded-xl bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] p-4">

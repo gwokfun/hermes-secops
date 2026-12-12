@@ -211,7 +211,7 @@ async function handleApplySync() {
     emit('updated', res.profile);
     emit(
       'toast',
-      `已完成 ${appliedCount} 项模块同步（前快照 ${res.sync.pre_snapshot_id}），ACP 进程已标记待重启生效`,
+      `已完成 ${appliedCount} 项模块同步（前快照 ${res.sync.pre_snapshot_id}），新配置将在角色重载后生效`,
       'success'
     );
     if (res.sync.remaining_diff) {

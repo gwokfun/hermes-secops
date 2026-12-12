@@ -82,7 +82,7 @@ export async function uploadPlanToGoogleDrive(options: {
     throw new Error('请先使用 Google 账号登录后再上传');
   }
 
-  const trimmedName = options.fileName.trim() || '安全运营平台多Agent整合实施方案-v1.2';
+  const trimmedName = options.fileName.trim() || 'SecOps-Agno-运行时与升级方案-v1';
   const finalName =
     options.format === 'markdown' && !trimmedName.endsWith('.md')
       ? `${trimmedName}.md`
@@ -96,7 +96,7 @@ export async function uploadPlanToGoogleDrive(options: {
         : 'text/markdown',
   };
 
-  const boundary = `hermes_plan_boundary_${Date.now()}`;
+  const boundary = `secops_plan_boundary_${Date.now()}`;
   const body = [
     `--${boundary}`,
     'Content-Type: application/json; charset=UTF-8',

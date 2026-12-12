@@ -1,4 +1,4 @@
-# Hermes SecOps Studio — 项目工程规范 (`AGENTS.md`)
+# SecOps Studio — 项目工程规范 (`AGENTS.md`)
 
 本文件定义本仓库的项目定位、架构边界、运行时红线、安全约束、编码约定及验证门禁。所有开发者与自动化编码 Agent 在修改代码前必须遵守以下规范。
 
@@ -14,7 +14,7 @@
 
 ## 1. 架构边界与端口约定
 
-- **单轨运行时**。主平台每个 Agent 对应一个 Profile，Agno 进程内执行，DBOS 统一派发协作节点。长期记忆统一归口 OpenViking。独立跨网节点继续沿用原协议。
+- **单轨运行时**。主平台每个 Agent 对应一个 Profile，Agno 进程内执行，DBOS 统一派发协作节点。长期记忆统一归口 OpenViking。仅维护平台内单次任务和协作任务。
 - **实时通道**：WebSocket 保持 **1:1 透传**，通过单调递增 `seq` 与 `after_seq` 游标保证断线重连无损补帧。
 - **固定端口布局**：
   - `3000`：`server.ts`（Express 代理 + Vue SPA 宿主，对外入口）
@@ -30,7 +30,7 @@
 
 ## 2. 运行时与依赖红线（不可违背）
 
-1. **主平台运行时**。使用 Python 3.14 与 `bridge/requirements.txt` 锁定的 Agno。避免依赖外置 Hermes 可执行文件和每角色子进程。保留旧看板只读访问。
+1. **主平台运行时**。使用 Python 3.14 与 `bridge/requirements.txt` 锁定的 Agno。禁止依赖外置智能体 CLI 或每角色子进程。保留旧看板只读访问。
 2. **上下文隔离**。每轮建立独立 Agent。按 Profile 校验技能、工具、知识和模型凭据的作用域，默认不允许技能脚本执行。DBOS 节点重放必须保护外部副作用。
 3. **`.pydeps` 零软链接**：
    - 本地 `.pydeps/` 目录必须保持 `0` 软链接，且不进入 Docker 构建上下文（已在 `.dockerignore` 排除）。

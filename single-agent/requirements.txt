@@ -1,6 +1,0 @@
-fastapi==0.133.1
-uvicorn==0.54.0
-pydantic==2.14.1
-httpx==0.28.1
-agent-client-protocol==1.1.0
-PyYAML==6.0.2

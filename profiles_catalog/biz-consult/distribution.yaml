@@ -3,7 +3,6 @@ version: 1.0.0
 category: 安全合规
 display_name: 业务安全咨询助手
 description: 面向研发与业务团队解答合规基线、对外 API 鉴权规范与数据分级分类问题。
-hermes_requires: ">=0.23.1"
 tier: on_demand
 task_concurrency_limit: 4
 model: deepseek-r1-secops

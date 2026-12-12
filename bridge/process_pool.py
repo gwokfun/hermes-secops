@@ -26,11 +26,11 @@ class ProfileProcessSlot:
     active_tasks: int = 0
     pending_config_change: bool = False
     last_active_at: str = field(default_factory=_now_iso)
-    # Map acp_session_id -> context dict for permission audit attribution
+    # Map runtime_session_id -> context dict for permission audit attribution
     session_context: Dict[str, Dict[str, str]] = field(default_factory=dict)
 
 
-class AcpProcessPool:
+class AgnoProcessPool:
     def __init__(self) -> None:
         self.slots: Dict[str, ProfileProcessSlot] = {}
         self._lock = asyncio.Lock()
@@ -63,13 +63,13 @@ class AcpProcessPool:
     def bind_session_audit_context(
         self,
         profile_name: str,
-        acp_session_id: str,
+        runtime_session_id: str,
         target_type: str,
         target_id: str,
         user_id: str,
     ) -> None:
         slot = self._slot(profile_name)
-        slot.session_context[acp_session_id] = {
+        slot.session_context[runtime_session_id] = {
             "target_type": target_type,
             "target_id": target_id,
             "user_id": user_id,
@@ -107,7 +107,7 @@ class AcpProcessPool:
             if cfg.get("enabled", True) and cfg.get("tier") == "resident":
                 try:
                     await self.ensure_started(cfg["name"])
-                    logger.info("Resident ACP profile [%s] booted", cfg["name"])
+                    logger.info("Resident Agno profile [%s] booted", cfg["name"])
                 except Exception as exc:
                     logger.error("Failed to boot resident profile [%s]: %s", cfg["name"], exc)
 
@@ -183,7 +183,7 @@ class AcpProcessPool:
         try:
             await self.restart_profile(profile_name)
         except Exception as exc:
-            logger.error("Failed to recycle ACP profile [%s]: %s", profile_name, exc)
+            logger.error("Failed to recycle Agno profile [%s]: %s", profile_name, exc)
         finally:
             self._recycling.discard(profile_name)
 
@@ -204,9 +204,9 @@ class AcpProcessPool:
             and profile_name not in self._recycling
         ):
             self._recycling.add(profile_name)
-            logger.info("Drained [%s]; recycling ACP process to apply config", profile_name)
+            logger.info("Drained [%s]; recycling Agno profile to apply config", profile_name)
             recycle_task = asyncio.create_task(self._safe_recycle_profile(profile_name))
             await asyncio.shield(recycle_task)
 
 
-process_pool = AcpProcessPool()
+process_pool = AgnoProcessPool()

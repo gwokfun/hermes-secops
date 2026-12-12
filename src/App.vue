@@ -234,7 +234,7 @@ function handleOpenAudit() {
             <Shield class="w-4 h-4" />
           </div>
           <span class="font-bold text-[15px] tracking-tight whitespace-nowrap">
-            Hermes SecOps 安全运营平台
+            SecOps 安全运营平台
           </span>
           <span
             class="hidden sm:inline px-2 py-0.5 rounded bg-slate-100 dark:bg-[#232836] text-[11px] font-mono text-slate-600 dark:text-slate-300"
@@ -256,7 +256,7 @@ function handleOpenAudit() {
             @click="showPlanModal = true"
           >
             <CloudUpload class="w-3.5 h-3.5" />
-            <span>v1.2 方案 · Drive</span>
+            <span>Agno 方案 · Drive</span>
           </button>
           <button
             type="button"

@@ -157,7 +157,7 @@ async def execute(name, prompt, emit=None, planning=False):
             else build_tools(name, cfg)
         )
         for srv in [] if planning else cfg.get("mcp_servers", []):
-            if srv.get("status") == "error" or srv.get("transport") not in (
+            if not srv.get("tools") or srv.get("status") == "error" or srv.get("transport") not in (
                 "http",
                 "sse",
             ):
@@ -170,7 +170,7 @@ async def execute(name, prompt, emit=None, planning=False):
 
             mcp = MCPTools(
                 url=srv["target"],
-                include_tools=srv.get("tools") or None,
+                include_tools=srv["tools"],
                 tool_name_prefix="mcp_" + ident.lower(),
                 transport="sse" if srv["transport"] == "sse" else "streamable-http",
                 headers={"Authorization": f"Bearer {secret}"} if secret else {},
@@ -236,7 +236,7 @@ class AgnoClient:
         self.pending = {}
         self.is_alive = True
 
-    async def new_session(self, **kwargs):
+    async def new_session(self):
         return uuid.uuid4().hex
 
     def register_session_handler(self, sid, handler):

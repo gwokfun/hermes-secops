@@ -526,7 +526,7 @@ async function startServer(): Promise<void> {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(
-      `Hermes SecOps v1.2 (Vue 3.5 + TinyRobot + FastAPI Platform Backend) on http://localhost:${PORT}`
+      `SecOps v1.2 (Vue 3.5 + TinyRobot + FastAPI Platform Backend) on http://localhost:${PORT}`
     );
   });
 }

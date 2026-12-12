@@ -58,7 +58,7 @@ const showAddMcp = ref(false);
 const mcpForm = ref({
   name: '',
   category: '安全集成',
-  transport: 'http' as 'http' | 'stdio',
+  transport: 'http' as 'http' | 'sse',
   target: '',
   secret: '',
   toolsCsv: 'query_events, get_asset_info',
@@ -854,7 +854,7 @@ onMounted(() => {
         >
           <ShieldAlert class="w-4 h-4 shrink-0" />
           <span>
-            YOLO 模式下，工具集最小化是唯一执行边界。在此维护内置工具的全局风险分级与「默认工具」标签，具体启停请在「智能体 → 配置能力」按 Profile 授权。
+            这里维护工具策略标签。Agno 内置检索使用 OpenViking，其他能力请通过 Gateway 或 HTTP/SSE MCP 单独授权。
           </span>
         </div>
 
@@ -983,7 +983,7 @@ onMounted(() => {
               class="w-full h-9 px-2.5 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d]"
             >
               <option value="http">HTTP / Streamable</option>
-              <option value="stdio">stdio</option>
+              <option value="sse">SSE</option>
             </select>
           </div>
           <div class="col-span-2">

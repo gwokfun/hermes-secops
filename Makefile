@@ -1,4 +1,4 @@
-# Hermes SecOps Studio (v1.2) — Unified Developer, Build, Deploy & Verification Makefile
+# SecOps Studio (v1.2) — Unified Developer, Build, Deploy & Verification Makefile
 # Compatible with GNU Make 3.81+ (macOS / Linux)
 
 .DEFAULT_GOAL := help
@@ -31,27 +31,25 @@ COMPOSE_CMD := $(COMPOSE_BIN) --env-file $(ENV_FILE) -f $(COMPOSE_FILE)
 # Runtime & Verification Overrides
 BASE_URL ?= http://127.0.0.1:3000
 OV_URL ?= http://127.0.0.1:1933
-HERMES_BIN ?= /tmp/hermes-venv/bin/hermes
 GROUP ?=
 FILES ?=
 SERVICE ?=
 SHELL_SERVICE ?= agent-runtime
 CONFIRM ?= no
-WIKI_DIR ?=
 KB_SYNC_FLAGS ?=
 
 .PHONY: help \
-	setup setup-env setup-hermes check-pydeps \
+	setup setup-env check-pydeps \
 	dev dev-ov dev-stage2 dev-mock \
 	lint build check-compose docker-build \
 	up up-ov restart down down-volumes ps logs \
 	doctor check-diff test-l0 test-l4 test-e2e verify cleanup \
-	kb-sync-wiki kb-sync-openviking kb-sync-platform \
-	status hermes-check docker-health shell snapshot-list \
+	kb-sync-openviking kb-sync-platform \
+	status docker-health shell snapshot-list \
 	clean clean-runtime
 
 help: ## 显示所有可用的 Make 命令及变量说明
-	@echo "Hermes SecOps Studio v1.2 — Make 快捷指令 (当前架构: $(EFFECTIVE_ARCH), Compose: $(COMPOSE_FILE))"
+	@echo "SecOps Studio v1.2 — Make 快捷指令 (当前架构: $(EFFECTIVE_ARCH), Compose: $(COMPOSE_FILE))"
 	@echo ""
 	@echo "常用变量覆盖示例:"
 	@echo "  ARCH=amd64|arm64|auto   ENV_FILE=.env.docker   OV_URL=http://127.0.0.1:1933"
@@ -61,7 +59,7 @@ help: ## 显示所有可用的 Make 命令及变量说明
 
 # ==================== 1. 环境初始化 (Setup) ====================
 
-setup: setup-env ## 一键初始化本地开发环境（模板、冻结前端依赖、精简 Hermes 与 .pydeps 校验）
+setup: setup-env ## 一键初始化本地开发环境（模板、冻结前端依赖、Agno 与 .pydeps 校验）
 	@if command -v bun >/dev/null 2>&1 && [ -f bun.lock ]; then \
 		echo "[setup] installing frozen dependencies via bun.lock ..."; \
 		bun install --frozen-lockfile; \
@@ -76,9 +74,6 @@ setup-env: ## 仅在缺失时初始化 .env、.env.docker 与 docker/openviking/
 	@if [ ! -f .env ] && [ -f .env.example ]; then cp .env.example .env && echo "[setup-env] created .env from .env.example"; fi
 	@if [ ! -f $(ENV_FILE) ] && [ -f .env.docker.example ]; then cp .env.docker.example $(ENV_FILE) && echo "[setup-env] created $(ENV_FILE) from .env.docker.example"; fi
 	@if [ ! -f docker/openviking/ov.conf ] && [ -f docker/openviking/ov.conf.example ]; then cp docker/openviking/ov.conf.example docker/openviking/ov.conf && echo "[setup-env] created docker/openviking/ov.conf from ov.conf.example"; fi
-
-setup-hermes: ## 在 /tmp 安装精简版 hermes-agent（Python 3.14 + uv，不污染工作区）
-	bash scripts/fetch_slim_hermes.sh
 
 check-pydeps: ## 校验 .pydeps 保持 0 软链接（AGENTS.md 红线）
 	@if [ -d .pydeps ]; then \
@@ -97,10 +92,10 @@ dev: ## 启动本地全栈开发服务（3000 前端 + 18080 后端 + 19000 Brid
 dev-ov: ## 启动本地全栈并直连 OpenViking 容器（可通过 OV_URL=... 覆盖地址）
 	OPENVIKING_URL="$(OV_URL)" $(NPM) run dev
 
-dev-stage2: ## 启动无前端精简联调栈（Fake LLM + Bridge 真实 Hermes ACP + Platform Backend）
+dev-stage2: ## 启动无前端精简联调栈（Fake LLM + Bridge Agno + Platform Backend）
 	bash scripts/debug_stage2.sh
 
-dev-mock: ## 启动纯内存 Mock 模式（仅 3000 + 18080，免 Hermes/Bridge）
+dev-mock: ## 启动纯内存 Mock 模式（仅 3000 + 18080，免 Bridge）
 	BRIDGE_MODE=mock $(NPM) run dev
 
 # ==================== 3. 构建与静态检查 (Build & Lint) ====================
@@ -146,7 +141,7 @@ logs: ## 实时查看容器日志（可传 SERVICE=agent-runtime 指定单容器
 
 # ==================== 5. 风险驱动验证工程 (Verify) ====================
 
-doctor: ## L3 运行时健康检查（4 端口 + hermes-venv + .pydeps + ACP 进程池 + OpenViking）
+doctor: ## L3 运行时健康检查（4 端口 + Agno SDK + .pydeps + Agno 角色状态 + OpenViking）
 	$(PYTHON) scripts/verify.py doctor
 
 check-diff: ## L5 改动映射受影响域与防漂移检查（无 .git 时传 FILES=a,b）
@@ -175,10 +170,6 @@ verify: ## 执行全量分层验证（L3 + L0 + L4 + L1）并自动清理 vrf-* 
 cleanup: ## 清理 vrf-* 临时测试数据并校验默认 3 Profile 与 3 知识库完整
 	$(PYTHON) scripts/verify.py cleanup
 
-kb-sync-wiki: ## 将仓库 knowledge-base/ 幂等导入或更新到 llm-wiki（需传 WIKI_DIR=...，可选 KB_SYNC_FLAGS="--dry-run"）
-	@if [ -z "$(WIKI_DIR)" ]; then echo "Usage: make kb-sync-wiki WIKI_DIR=/path/to/<profile>/wiki"; exit 1; fi
-	$(PYTHON) scripts/sync_knowledge_base.py --target llm-wiki --wiki-dir "$(WIKI_DIR)" $(KB_SYNC_FLAGS)
-
 kb-sync-openviking: ## 将仓库 knowledge-base/ 幂等导入或更新到直连 OpenViking 服务（可用 OV_URL=... 覆盖）
 	$(PYTHON) scripts/sync_knowledge_base.py --target openviking --openviking-url "$(OV_URL)" $(KB_SYNC_FLAGS)
 
@@ -187,7 +178,7 @@ kb-sync-platform: ## 将仓库 knowledge-base/ 幂等导入或更新到主平台
 
 # ==================== 6. 调试与排障 (Debug) ====================
 
-status: ## 一键探活本地端口（3000/18080/19000/18999/1933）并打印 ACP 进程池与 OpenViking 状态
+status: ## 一键探活本地端口（3000/18080/19000/18999/1933）并打印 Agno 角色状态与 OpenViking 状态
 	@for item in \
 		"secops-proxy:3000:$(BASE_URL)/api/health" \
 		"platform-backend:18080:http://127.0.0.1:18080/api/health" \
@@ -199,17 +190,10 @@ status: ## 一键探活本地端口（3000/18080/19000/18999/1933）并打印 AC
 		printf "  %-18s :%-5s -> HTTP %s\n" "$$name" "$$port" "$${code:-000}"; \
 	done
 	@if raw=$$(curl -sf --max-time 3 "$(BASE_URL)/api/v1/runtime/processes"); then \
-		printf '%s' "$$raw" | $(PYTHON) -c "import json,sys; d=json.load(sys.stdin); print('  openviking-runtime :', d.get('openviking')); [print(f\"  acp[{p.get('profile')}] : status={p.get('status')} tier={p.get('tier')} pid={p.get('pid')} rss={p.get('memory_rss_mb')}MB\") for p in d.get('items',[])]"; \
+		printf '%s' "$$raw" | $(PYTHON) -c "import json,sys; d=json.load(sys.stdin); print('  openviking-runtime :', d.get('openviking')); [print(f\"  profile[{p.get('profile')}] : status={p.get('status')} tier={p.get('tier')} pid={p.get('pid')} rss={p.get('memory_rss_mb')}MB\") for p in d.get('items',[])]"; \
 	else \
 		echo "  runtime/processes unavailable"; \
 	fi
-
-hermes-check: ## 直接校验精简版 hermes acp --check 运行时可用性
-	@if [ ! -x "$(HERMES_BIN)" ]; then \
-		echo "Missing $(HERMES_BIN); run 'make setup-hermes' first."; \
-		exit 1; \
-	fi
-	"$(HERMES_BIN)" acp --check
 
 docker-health: ## 容器模式下全链路健康校验（3000 + openviking 内网 1933 + agent-runtime 内网 19000）
 	@echo "[docker-health] secops (3000):" && curl -sf "$(BASE_URL)/api/health" && echo ""

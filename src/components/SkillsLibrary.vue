@@ -228,10 +228,10 @@ onMounted(() => {
     >
       <div>
         <h1 class="text-[16px] font-semibold">
-          技能库（OpenViking 共享技能 + Hermes 机器级内置）
+          技能库（OpenViking 共享技能 + 平台内置）
         </h1>
         <p class="text-[12.5px] text-slate-500 dark:text-slate-400 mt-0.5">
-          共享技能存于 OpenViking <code>viking://agent/skills/</code>（在线读写，同步即覆盖 Profile 本地修改）；内置技能随 Hermes 0.23.1 发布（只读）。点击条目查看详情。
+          共享技能存于 OpenViking <code>viking://agent/skills/</code>（在线读写，同步即覆盖 Profile 本地修改）；内置技能随 平台 发布（只读）。点击条目查看详情。
         </p>
       </div>
       <div class="flex items-center gap-2">
@@ -416,7 +416,7 @@ onMounted(() => {
               {{
                 selectedSkill.kind === 'shared'
                   ? selectedSkill.viking_uri
-                  : `hermes-0.23.1 builtin: ${selectedSkill.name}`
+                  : `secops builtin: ${selectedSkill.name}`
               }}
             </p>
           </div>

@@ -183,8 +183,6 @@ const visibleNativeItems = computed(() => {
   if (nativeScopeFilter.value === 'host') {
     return items.filter(
       (i) =>
-        i.source_scope === 'hermes_home_default' ||
-        i.source_scope === 'hermes_home_profiles' ||
         i.source_scope === 'bridge_profiles_dir'
     );
   }
@@ -354,7 +352,7 @@ async function loadNativeProfiles() {
     nativeCatalog.value = await platformApi.listNativeProfiles();
   } catch (err) {
     sourcesError.value =
-      err instanceof Error ? err.message : '加载原生 Hermes Profile 列表失败';
+      err instanceof Error ? err.message : '加载本地 Profile 列表失败';
   } finally {
     loadingSources.value = false;
   }
@@ -444,10 +442,6 @@ function scopeBadgeLabel(scope: NativeProfileItem['source_scope']): string {
   switch (scope) {
     case 'catalog_distribution':
       return '仓库内置';
-    case 'hermes_home_default':
-      return 'Hermes 默认';
-    case 'hermes_home_profiles':
-      return '宿主机原生';
     case 'bridge_profiles_dir':
       return '本地目录';
     default:
@@ -597,7 +591,7 @@ onMounted(() => {
     >
       <div>
         <h1 class="text-[16px] font-semibold">
-          智能体管理（1 Agent = 1 Hermes Profile）
+          智能体管理（1 Agent = 1 Profile）
         </h1>
         <p class="text-[12.5px] text-slate-500 dark:text-slate-400 mt-0.5">
           每个角色独立配置模型、工具、技能与知识库。角色共享 Agno 运行时，修改后用于新的执行。
@@ -629,7 +623,7 @@ onMounted(() => {
         v-if="loading"
         class="py-16 text-center text-[13px] text-slate-400"
       >
-        正在加载 Hermes Profile 注册表...
+        正在加载 Profile 注册表...
       </div>
 
       <div
@@ -833,7 +827,7 @@ onMounted(() => {
           class="px-5 py-4 border-b border-slate-200 dark:border-[#2a2f3c] flex items-center justify-between gap-3 shrink-0"
         >
           <div>
-            <h2 class="text-[15px] font-semibold">派生或新建 Hermes Profile</h2>
+            <h2 class="text-[15px] font-semibold">派生或新建 Profile</h2>
             <p class="text-[12px] text-slate-500 dark:text-slate-400 mt-0.5">
               以仓库内置或原生 Profile 作为只读母本派生独立智能体实例，或直接空白新建
             </p>
@@ -931,7 +925,7 @@ onMounted(() => {
                   ]"
                   @click="nativeScopeFilter = 'host'"
                 >
-                  宿主机原生 ({{ nativeCatalog.summary.host_native_count }})
+                  本地目录 ({{ nativeCatalog.summary.host_native_count }})
                 </button>
               </div>
               <div v-else class="text-[12px] font-medium text-slate-600 dark:text-slate-300">
@@ -1489,7 +1483,7 @@ onMounted(() => {
             >
               <ShieldAlert class="w-4 h-4 shrink-0 mt-0.5" />
               <div>
-                <strong>高风险工具警告（YOLO 模式）</strong>：当前勾选了高风险执行工具。由于运行态不做人工审批拦截，该授予将重点标记并写入 <code>mgmt_audit</code>，请确认确为职责必需。
+                <strong>高风险工具警告</strong>：当前勾选了高风险执行工具。由于运行态不做人工审批拦截，该授予将重点标记并写入 <code>mgmt_audit</code>，请确认确为职责必需。
               </div>
             </div>
 
@@ -1730,7 +1724,7 @@ onMounted(() => {
             <h3 class="text-[15px] font-semibold">解绑原生引用 Profile？</h3>
             <p class="text-[13px] text-slate-600 dark:text-slate-300 mt-1.5 leading-5">
               <strong>{{ removeTarget.display_name }}</strong>
-              （<code class="font-mono">{{ removeTarget.name }}</code>）直接引用了宿主机 Hermes 原生目录。默认仅从平台解绑，完整保留底层原生文件。
+              （<code class="font-mono">{{ removeTarget.name }}</code>）直接引用了平台运行目录。默认仅从平台解绑，完整保留底层原生文件。
             </p>
           </div>
         </div>

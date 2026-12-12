@@ -11,7 +11,7 @@ RUN     apt-get -o Acquire::Retries=3 update && \
       ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
     /usr/bin/tini --version && \
-    git config --global user.name "Hermes SecOps Bridge" && \
+    git config --global user.name "SecOps Bridge" && \
     git config --global user.email "secops-bridge@local"
 
 COPY backend/requirements.txt ./requirements.txt

@@ -1,7 +1,7 @@
-# Hermes SecOps Studio — 安全运营告警与事件管理中心方案与产品需求规格说明（PRD v5.0）
+# SecOps Studio — 安全运营告警与事件管理中心方案与产品需求规格说明（PRD v5.0）
 
 > 文档版本：v5.0（基础版；后续增强演进与生产重实现规范请一并参阅 **[`docs/incident-management-enhancement-prd-v5.1.md`](./incident-management-enhancement-prd-v5.1.md)**）  
-> 适用范围：Hermes SecOps Studio（Demo 原型验证与生产复刻蓝图）  
+> 适用范围：SecOps Studio（Demo 原型验证与生产复刻蓝图）
 > 关联规范：`AGENTS.md`、`docs/incident-management-enhancement-prd-v5.1.md`、`docs/playbook-orchestration-dbos-prd-v4.md`、`docs/task-center-plan-and-prd-v3.md`
 
 ---

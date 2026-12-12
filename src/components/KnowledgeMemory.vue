@@ -361,7 +361,7 @@ onMounted(() => {
           知识库与长期记忆（OpenViking 独立服务）
         </h1>
         <p class="text-[12.5px] text-slate-500 dark:text-slate-400 mt-0.5">
-          OpenViking 统一承载非结构化文档与 per-agent 长期记忆（已关闭 Hermes 原生 MEMORY.md 防双写漂移）；结构化 IOC/资产表仍保留在平台 MySQL。
+          OpenViking 统一承载非结构化文档与 per-agent 长期记忆。
         </p>
       </div>
       <div class="flex items-center gap-2">

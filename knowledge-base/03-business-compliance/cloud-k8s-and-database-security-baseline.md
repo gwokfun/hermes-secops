@@ -3,7 +3,6 @@ id: comp-cloud-k8s-and-database-baseline
 title: 应用 API、云原生 K8s 与数据库安全架构基线
 direction: 03-business-compliance
 kb_id: kb-biz-compliance
-wiki_path: runbooks/cloud-k8s-and-database-security-baseline.md
 version: "1.0"
 tags:
   - api-security

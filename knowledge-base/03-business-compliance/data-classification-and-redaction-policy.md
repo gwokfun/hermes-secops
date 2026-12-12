@@ -3,7 +3,6 @@ id: comp-data-classification-and-redaction
 title: 数据分类分级、日志与工单脱敏及合规审计规范
 direction: 03-business-compliance
 kb_id: kb-biz-compliance
-wiki_path: runbooks/data-classification-and-redaction-policy.md
 version: "1.0"
 tags:
   - data-security
@@ -26,7 +25,7 @@ tags:
 | **L1** | 公开数据 | 对外官网文档、公开安全公告、脱敏后的通用最佳实践 | 可公开查阅，保持完整性防篡改 |
 
 ## 2. 日志、工单、智能体对话与知识库脱敏红线
-任何安全运营系统、工单、事件跟进说明、跨网返回体及知识库（`llm-wiki` / `OpenViking`）写入前，**必须强制执行以下脱敏规则**：
+任何安全运营系统、工单、事件跟进说明、跨网返回体及知识库（`OpenViking`）写入前，**必须强制执行以下脱敏规则**：
 
 1. **凭据与密钥（绝对禁止明文）**：
    - `Authorization: Bearer ...`、Cookie/Session ID、API Key（`sk-*`、`AIza*`、`ghp_*`、`AKIA*`）、数据库密码、私钥（`-----BEGIN ... PRIVATE KEY-----`）必须替换为 `***REDACTED***`。

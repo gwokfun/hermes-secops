@@ -1,1 +1,1 @@
-# Hermes SecOps FastAPI Mock Backend package
+# SecOps FastAPI Mock Backend package

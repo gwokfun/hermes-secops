@@ -20,5 +20,5 @@ __pycache__/
 *.pyc
 tests/
 docs/*
-!docs/security-ops-agent-integration-plan-v1.2.md
+!docs/agno-runtime-plan-v1.md
 .verification/

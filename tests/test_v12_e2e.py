@@ -1,9 +1,9 @@
 """
-Hermes SecOps v1.2 Full-Stack Automated Verification Test Suite.
+SecOps v1.2 Full-Stack Automated Verification Test Suite.
 
 Validates the live end-to-end stack:
   Express Proxy (3000) -> FastAPI Platform Backend (18080, BRIDGE_MODE=remote)
-  -> Standalone Agent-Bridge (19000) -> Real trimmed `hermes --yolo acp`
+  -> Standalone Agent-Bridge (19000) -> Agno SDK
   -> Local Fake OpenAI LLM (18999) + Real Git Snapshots + SQLite Persistence.
 
 Usage:
@@ -20,7 +20,7 @@ import stat
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Coroutine, Dict, List, Optional
 
@@ -93,10 +93,11 @@ async def tc_a1_health(client: httpx.AsyncClient) -> str:
         assert bh.get("openviking_locked_version") == "0.5.6.2", bh
         assert bh.get("openviking_mode") in ("embedded", "remote"), bh
         assert bh.get("openviking_status") in ("embedded", "connected", "unreachable"), bh
-        runner.ctx["acp_mode"] = bh["acp_mode"]
+        assert bh["engine"] == "agno" and bh["agno_version"] == "3.3.3"
+        runner.ctx["engine"] = bh["engine"]
     return (
         f"bridge_mode={data['bridge_mode']}, py={bh['python_version']}, "
-        f"acp_mode={bh['acp_mode']}, ov={bh['openviking_mode']}/{bh['openviking_status']}"
+        f"engine={bh['engine']}, ov={bh['openviking_mode']}/{bh['openviking_status']}"
     )
 
 
@@ -199,8 +200,10 @@ async def tc_b2_create_and_slug_guard(client: httpx.AsyncClient) -> str:
     assert r.status_code == 200, r.text
     runner.ctx["qa_profile"] = slug
     pdir = BRIDGE_DATA_DIR / "profiles" / slug
-    assert (pdir / "AGENTS.md").exists() and (pdir / "config.yaml").exists()
-    return f"traversal=400, created={slug} with AGENTS.md & config.yaml"
+    assert all((pdir / path).is_file() for path in ("AGENTS.md", "SOUL.md", "profile_meta.json", "mcp_servers.json"))
+    assert not (pdir / "config.yaml").exists()
+    assert json.loads((pdir / "profile_meta.json").read_text())["name"] == slug
+    return f"traversal=400, created={slug} with prompts and profile metadata"
 
 
 async def tc_b3_update_prompts(client: httpx.AsyncClient) -> str:
@@ -253,7 +256,7 @@ async def tc_b6_profile_native_distribution_and_upstream_sync(client: httpx.Asyn
             r_forbid.text,
         )
 
-    # 2. platform_admin fetches real on-disk native profiles (6 catalog Distribution + host native)
+    # 2. platform_admin fetches real on-disk native profiles (6 catalog Distribution + local directories)
     r_nat = await client.get("/api/v1/profiles/native")
     assert r_nat.status_code == 200, r_nat.text
     nat_payload = r_nat.json()
@@ -271,7 +274,7 @@ async def tc_b6_profile_native_distribution_and_upstream_sync(client: httpx.Asyn
             "name": "vrf-prof-badadopt",
             "display_name": "vrf-非法纳管",
             "creation_mode": "adopt_native",
-            "source_ref": "hermes_profile:../etc",
+            "source_ref": "bridge:../etc",
         },
     )
     assert r_bad_path.status_code == 400 and r_bad_path.json()["code"] == "BAD_REQUEST", (
@@ -294,8 +297,6 @@ async def tc_b6_profile_native_distribution_and_upstream_sync(client: httpx.Asyn
 
     ts = int(time.time()) % 100000
     created_slugs: List[tuple[str, bool]] = []
-    adopted_default_label = "skipped(no-host-default)"
-    derived_host_label = "skipped(no-host-default)"
     try:
         # 4. Derive from real on-disk catalog Distribution profile (catalog:phishing-analyst)
         drv_slug = f"vrf-prof-drv-{ts}"
@@ -342,56 +343,12 @@ async def tc_b6_profile_native_distribution_and_upstream_sync(client: httpx.Asyn
         assert r_detach.status_code == 200, r_detach.text
         assert r_detach.json()["profile"]["lineage_mode"] == "standalone", r_detach.json()
 
-        # 6. Direct-reference adopt of host native ~/.hermes default + safe unbind (never delete ~/.hermes)
-        default_item = by_id.get("hermes_default:default")
-        if default_item and not default_item.get("already_managed"):
-            r_adp = await client.post(
-                "/api/v1/profiles",
-                json={
-                    "name": "default",
-                    "display_name": "Hermes 原生 Default",
-                    "tier": "on_demand",
-                    "task_concurrency_limit": 2,
-                    "creation_mode": "adopt_native",
-                    "source_ref": "hermes_default:default",
-                },
-            )
-            assert r_adp.status_code == 200, r_adp.text
-            adp_prof = r_adp.json()["profile"]
-            assert adp_prof["direct_reference"] is True and adp_prof["name"] == "default", adp_prof
-            try:
-                # Trying to delete default files must be rejected with 400
-                r_del_forbid = await client.delete("/api/v1/profiles/default?delete_files=true")
-                assert r_del_forbid.status_code == 400 and r_del_forbid.json()["code"] == "BAD_REQUEST", (
-                    r_del_forbid.status_code,
-                    r_del_forbid.text,
-                )
-            finally:
-                # Safe unbind must succeed without removing host ~/.hermes
-                r_unbind = await client.delete("/api/v1/profiles/default")
-                assert r_unbind.status_code == 200 and r_unbind.json().get("action") == "unbound", r_unbind.text
-            hermes_home = Path(os.getenv("HERMES_NATIVE_HOME", str(Path.home() / ".hermes"))).expanduser()
-            assert hermes_home.is_dir(), f"host {hermes_home} must stay intact after unbind"
-            adopted_default_label = "default(direct_ref+safe_unbind)"
-
-            # 7. Derive from host native default via Hermes Dashboard API (or CLI fallback)
-            hd_slug = f"vrf-prof-hd-{ts}"
-            r_hd = await client.post(
-                "/api/v1/profiles",
-                json={
-                    "name": hd_slug,
-                    "display_name": "vrf-原生Default派生",
-                    "tier": "on_demand",
-                    "task_concurrency_limit": 2,
-                    "creation_mode": "derive",
-                    "source_ref": "hermes_default:default",
-                },
-            )
-            assert r_hd.status_code == 200, r_hd.text
-            created_slugs.append((hd_slug, True))
-            hd_prof = r_hd.json()["profile"]
-            assert hd_prof["lineage_mode"] == "derived" and hd_prof["derived_from"] == "default", hd_prof
-            derived_host_label = hd_slug
+        assert all(i["source_scope"] in {"catalog_distribution", "bridge_profiles_dir", "platform_profiles"} for i in items)
+        rejected = await client.post("/api/v1/profiles", json={
+            "creation_mode": "derive", "name": "vrf-unsupported-source", "display_name": "invalid",
+            "source_ref": "external:default",
+        })
+        assert rejected.status_code == 400, rejected.text
     finally:
         for s, del_files in created_slugs:
             q = "?delete_files=true" if del_files else ""
@@ -399,7 +356,7 @@ async def tc_b6_profile_native_distribution_and_upstream_sync(client: httpx.Asyn
 
     return (
         f"native={summary.get('catalog_count', 0)} catalog/{len(items)} total, "
-        f"derived={drv_slug}(diff+detach_ok), host_adopt={adopted_default_label}, host_derive={derived_host_label}"
+        f"derived={drv_slug}(diff+detach_ok)"
     )
 
 
@@ -599,7 +556,7 @@ async def tc_c1_deeplink_conversation(client: httpx.AsyncClient) -> str:
     return f"conv={conv['id']} prefilled alert context (seq=1)"
 
 
-async def tc_c2_ws_streaming_real_acp(client: httpx.AsyncClient) -> str:
+async def tc_c2_ws_streaming_agno(client: httpx.AsyncClient) -> str:
     conv_id = runner.ctx["qa_conv_id"]
     # Wait for resident incident-triage if still warming up
     for _ in range(40):
@@ -927,7 +884,7 @@ async def tc_e3_mcp_gateway_catalog_and_granular_auth(client: httpx.AsyncClient)
     assert cat["gateway"]["config_mode"] == "env_readonly"
     assert cat["summary"]["total_tools"] >= 10 and cat["summary"]["cross_network_tools"] >= 3
     service_types = {s["service_type"] for s in cat["services"]}
-    assert {"waf", "siem", "edr", "cmdb", "ti", "agent"}.issubset(service_types), service_types
+    assert {"waf", "siem", "edr", "cmdb", "ti", "incident"}.issubset(service_types), service_types
 
     outnet_waf = next((t for t in cat["tools"] if t["name"] == "out-net/waf/getlogs"), None)
     assert outnet_waf is not None, "out-net/waf/getlogs missing from MCP Gateway catalog"
@@ -935,9 +892,7 @@ async def tc_e3_mcp_gateway_catalog_and_granular_auth(client: httpx.AsyncClient)
     assert outnet_waf["network_zone"] == "out-net"
     assert outnet_waf["is_cross_network"] is True
 
-    outnet_agent = next((t for t in cat["tools"] if t["name"] == "out-net/agent/run_task"), None)
-    assert outnet_agent is not None, "out-net/agent/run_task missing from MCP Gateway catalog"
-    assert outnet_agent["service_type"] == "agent" and outnet_agent["is_cross_network"] is True
+    assert not any(t["name"].startswith("out-net/agent/") for t in cat["tools"])
 
     # 2. Server-side service_type + network_zone filtering
     r_filt = await client.get("/api/v1/mcp-gateway/catalog?service_type=waf&network_zone=out-net")
@@ -954,7 +909,7 @@ async def tc_e3_mcp_gateway_catalog_and_granular_auth(client: httpx.AsyncClient)
     r_sync_ok = await client.post("/api/v1/mcp-gateway/sync")
     assert r_sync_ok.status_code == 200 and r_sync_ok.json()["gateway"]["status"] == "connected"
 
-    # 4. Admin-only test invocation: readonly & agent_admin blocked (403), platform_admin succeeds on out-net/waf/getlogs & out-net/agent/*
+    # 4. Admin-only test invocation: readonly & agent_admin blocked (403), platform_admin succeeds on out-net/waf/getlogs
     aa_headers = {"X-Dev-User-Id": "vrf-aa", "X-Dev-Username": "vrf-aa", "X-Dev-Role": "agent_admin"}
     r_test_ro = await client.post(
         "/api/v1/mcp-gateway/tools/test",
@@ -982,10 +937,7 @@ async def tc_e3_mcp_gateway_catalog_and_granular_auth(client: httpx.AsyncClient)
         "/api/v1/mcp-gateway/tools/test",
         json={"tool_name": "out-net/agent/run_task", "arguments": {"prompt": "核查外网 WAF 异常状态"}},
     )
-    assert r_test_agent.status_code == 200, (r_test_agent.status_code, r_test_agent.text)
-    agent_body = r_test_agent.json()
-    assert agent_body["ok"] is True and agent_body["tool_name"] == "out-net/agent/run_task"
-    assert isinstance(agent_body.get("output_json"), dict) and agent_body["output_json"].get("status") == "succeeded"
+    assert r_test_agent.status_code in (400, 404), r_test_agent.text
 
     # High-risk tool test without confirm_high_risk must be rejected with 400
     r_high_deny = await client.post(
@@ -1131,10 +1083,10 @@ async def tc_f3_option_c_mcp_kb_probe(client: httpx.AsyncClient) -> str:
                 break
 
     full_text = "".join(deltas)
-    # In real hermes acp mode, openviking_mcp.py's kb_find is invoked and returns kb-soc-runbooks hits
-    if runner.ctx.get("acp_mode") == "agno":
+    # Verify the in-process kb_find call returns scoped hits.
+    if runner.ctx.get("engine") == "agno":
         assert any("kb_find" in str(e.get("tool_name", "")) for e in tool_events), (
-            f"Expected real Hermes ACP to invoke openviking_mcp kb_find tool, got events: {tool_events}"
+            f"Expected real Agno to invoke kb_find tool, got events: {tool_events}"
         )
         assert "kb-soc-runbooks" in full_text, f"Expected grounded kb-soc-runbooks hit in reply: {full_text!r}"
     else:
@@ -1348,7 +1300,7 @@ async def tc_g7_task_timeout_execution(client: httpx.AsyncClient) -> str:
         "/api/v1/tasks",
         json={
             "agent": "incident-triage",
-            "input": "[simulate_timeout] 测试任务超时并自动触发 ACP session/cancel",
+            "input": "[simulate_timeout] 测试任务超时并自动触发 取消当前回合",
             "idempotency_key": f"vrf-ui-timeout-{ts}",
             "timeout_sec": 5,
         },
@@ -1772,7 +1724,7 @@ async def tc_h5_agents_providers_and_disabled_conv_guard(client: httpx.AsyncClie
 async def tc_i1_frontend_html(client: httpx.AsyncClient) -> str:
     r = await client.get("/")
     assert r.status_code == 200, r.status_code
-    assert '<div id="root"></div>' in r.text and "Hermes SecOps" in r.text, r.text[:300]
+    assert '<div id="root"></div>' in r.text and "SecOps" in r.text, r.text[:300]
 
     entry = await client.get("/src/main.ts")
     assert entry.status_code == 200 and ('mount("#root")' in entry.text or "mount('#root')" in entry.text), (
@@ -2020,7 +1972,7 @@ async def tc_j1_swarm_native_e2e_and_mcp_readonly(client: httpx.AsyncClient) -> 
     )
     assert cm.status_code == 200 and len(cm.json()["swarm"]["comments"]) >= 1
 
-    # 4. Poll until native Hermes kanban dispatch finishes full DAG
+    # 4. Poll until DBOS dispatch finishes full DAG
     final = await _poll_swarm_until(client, sid, {"completed", "failed"}, timeout_sec=150.0)
     assert final["status"] == "completed", (
         final["status"],
@@ -3518,7 +3470,7 @@ async def tc_m6_checklist_slash_commands_and_metrics(client: httpx.AsyncClient) 
 
 
 async def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 E2E Verification Suite")
+    parser = argparse.ArgumentParser(description="SecOps v1.2 E2E Verification Suite")
     parser.add_argument(
         "--group",
         default="",
@@ -3537,7 +3489,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     cases = [
-        ("TC-A1", "auth", "系统健康与鉴权", "健康检查与远端 Bridge/Hermes 连通性", tc_a1_health),
+        ("TC-A1", "auth", "系统健康与鉴权", "健康检查与远端 Bridge/Agno 连通性", tc_a1_health),
         ("TC-A2", "auth", "系统健康与鉴权", "当前用户身份与上传配额查询", tc_a2_me),
         ("TC-A3", "auth", "系统健康与鉴权", "RBAC 角色与 Profile 越权拦截", tc_a3_rbac),
         ("TC-A4", "auth", "系统健康与鉴权", "Bridge 服务间令牌鉴权拦截", tc_a4_bridge_token),
@@ -3549,7 +3501,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-B6", "profile", "Profile 生命周期", "真实原生/Distribution Profile 纳管解绑、派生与分模块上游比对接口校验", tc_b6_profile_native_distribution_and_upstream_sync),
         ("TC-B7", "profile", "Profile 生命周期", "上游分模块选择性同步、Git 快照、本地 MCP/SOUL 保护、RBAC 与忽略/断开血缘校验", tc_b7_profile_upstream_diff_selective_sync_and_rbac),
         ("TC-C1", "chat", "对话与 WS 透传", "告警深链创建会话并预填上下文", tc_c1_deeplink_conversation),
-        ("TC-C2", "chat", "对话与 WS 透传", "Agno 1:1 WS 流式对话与落盘", tc_c2_ws_streaming_real_acp),
+        ("TC-C2", "chat", "对话与 WS 透传", "Agno 1:1 WS 流式对话与落盘", tc_c2_ws_streaming_agno),
         ("TC-C3", "chat", "对话与 WS 透传", "断线重连 after_seq 游标精准补帧", tc_c3_ws_after_seq_replay),
         ("TC-C4", "chat", "对话与 WS 透传", "按需 Profile 冷启动 agent_starting 与拉起", tc_c4_ondemand_cold_start),
         ("TC-C5", "chat", "对话与 WS 透传", "会话归档与活跃列表过滤", tc_c5_archive_conversations),
@@ -3561,9 +3513,9 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-E3", "kb-skill", "工具与 MCP", "MCP Gateway 全量目录、跨网 out-net/waf/getlogs 调试与 Profile 细粒度授权", tc_e3_mcp_gateway_catalog_and_granular_auth),
         ("TC-F1", "kb-skill", "知识库与记忆", "OpenViking 知识库流式上传、重索引与召回", tc_f1_kb_streaming_upload_recall),
         ("TC-F2", "kb-skill", "知识库与记忆", "每智能体 OpenViking 长期记忆隔离读取", tc_f2_agent_memories),
-        ("TC-F3", "kb-skill", "知识库与记忆", "方案C 推理中调用 openviking_mcp kb_find 与提示词无污染校验", tc_f3_option_c_mcp_kb_probe),
+        ("TC-F3", "kb-skill", "知识库与记忆", "方案C 推理中调用 kb_find 与提示词无污染校验", tc_f3_option_c_mcp_kb_probe),
         ("TC-F4", "kb-skill", "知识库与记忆", "自定义知识库创建、种子保留与记忆删除接口校验", tc_f4_create_custom_kb_and_memory_delete),
-        ("TC-G1", "task", "单次任务调试台", "单次任务幂等去重(202->200)与真实 Hermes 执行", tc_g1_g2_task_idempotency_and_text),
+        ("TC-G1", "task", "单次任务调试台", "单次任务幂等去重(202->200)与真实 Agno 执行", tc_g1_g2_task_idempotency_and_text),
         ("TC-G2", "task", "单次任务调试台", "带 output_schema 结构化 JSON 任务执行校验", tc_g3_task_structured_json),
         ("TC-G3", "task", "单次任务调试台", "非法结构化输出准确触发 SCHEMA_PARSE_FAILED", tc_g4_task_schema_parse_failed),
         ("TC-G4", "task", "单次任务调试台", "单次任务主动取消接口校验", tc_g5_task_cancel),
@@ -3576,7 +3528,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-H1", "profile", "运行时运维中心", "模型提供商只写凭据、0600 权限与 Git 忽略", tc_h1_provider_write_only_secret),
         ("TC-H2", "profile", "运行时运维中心", "Agno 共享进程内存与角色隔离", tc_h2_runtime_processes),
         ("TC-H3", "profile", "运行时运维中心", "Git 配置快照生成与一键回滚还原", tc_h3_git_snapshot_rollback),
-        ("TC-H4", "profile", "运行时运维中心", "YOLO 权限日志与管理变更审计可读", tc_h4_audits),
+        ("TC-H4", "profile", "运行时运维中心", "工具权限日志与管理变更审计可读", tc_h4_audits),
         ("TC-H5", "profile", "运行时运维中心", "Agents 启用过滤、Providers 脱敏与停用建会话拦截", tc_h5_agents_providers_and_disabled_conv_guard),
         ("TC-I1", "preview", "前端与预览网关", "前端首页路由与 SPA 挂载点可用性", tc_i1_frontend_html),
         ("TC-I2", "preview", "前端与预览网关", "Preview 域名 Host 放行与全量 Vite 模块无报错加载", tc_i2_preview_host_and_vite_crawl),

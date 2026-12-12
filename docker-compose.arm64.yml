@@ -30,8 +30,6 @@ services:
     build:
       context: .
       dockerfile: docker/agent-runtime/Dockerfile
-      args:
-        HERMES_IMAGE: "${HERMES_IMAGE:-nousresearch/hermes-agent:v0.23.1}"
       platforms:
         - linux/arm64
     platform: linux/arm64
@@ -46,14 +44,10 @@ services:
       BRIDGE_PORT: "19000"
       BRIDGE_DATA_DIR: "/data/bridge"
       BRIDGE_SERVICE_TOKEN: "${BRIDGE_SERVICE_TOKEN:-dev-bridge-token}"
-      ACP_COMMAND: "${ACP_COMMAND:-/opt/hermes/.venv/bin/hermes --yolo acp}"
-      HERMES_LOCKED_VERSION: "${HERMES_LOCKED_VERSION:-0.23.1}"
+      AGNO_CONCURRENCY: "${AGNO_CONCURRENCY:-3}"
+      HERMES_DATA_DIR: "/data/bridge/workflows"
       OPENVIKING_LOCKED_VERSION: "${OPENVIKING_LOCKED_VERSION:-0.5.6.2}"
-      MAX_ACP_PROCESSES: "${MAX_ACP_PROCESSES:-6}"
-      IDLE_TIMEOUT_MIN: "${IDLE_TIMEOUT_MIN:-30}"
-      ACP_COLD_START_TIMEOUT_SEC: "${ACP_COLD_START_TIMEOUT_SEC:-30}"
-      SWARM_DISPATCH_INTERVAL_SEC: "${SWARM_DISPATCH_INTERVAL_SEC:-3.0}"
-      SWARM_DEFAULT_TIMEOUT_SEC: "${SWARM_DEFAULT_TIMEOUT_SEC:-900}"
+      SWARM_DEFAULT_TIMEOUT_SEC: "${SWARM_DEFAULT_TIMEOUT_SEC:-1800}"
       OPENVIKING_URL: "http://openviking:1933"
       OPENVIKING_AUTH_MODE: "${OPENVIKING_AUTH_MODE:-trusted}"
       OPENVIKING_API_KEY: "${OPENVIKING_API_KEY:-}"
@@ -104,7 +98,6 @@ services:
       ALERT_API_TOKEN: "${ALERT_API_TOKEN:-}"
       CORS_ALLOWED_ORIGINS: "${CORS_ALLOWED_ORIGINS:-}"
       MAX_UPLOAD_MB: "${MAX_UPLOAD_MB:-50}"
-      HERMES_LOCKED_VERSION: "${HERMES_LOCKED_VERSION:-0.23.1}"
       OPENVIKING_LOCKED_VERSION: "${OPENVIKING_LOCKED_VERSION:-0.5.6.2}"
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:3000/api/health"]

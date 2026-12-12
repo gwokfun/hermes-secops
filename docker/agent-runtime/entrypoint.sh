@@ -5,9 +5,6 @@ export PYTHONPATH="/app:${PYTHONPATH:-}"
 export BRIDGE_HOST="${BRIDGE_HOST:-0.0.0.0}"
 export BRIDGE_PORT="${BRIDGE_PORT:-19000}"
 export BRIDGE_DATA_DIR="${BRIDGE_DATA_DIR:-/data/bridge}"
-export HERMES_WRITE_SAFE_ROOT="${HERMES_WRITE_SAFE_ROOT:-${BRIDGE_DATA_DIR}}"
-export HERMES_BIN="${HERMES_BIN:-/opt/hermes/.venv/bin/hermes}"
-export ACP_COMMAND="${ACP_COMMAND:-/opt/hermes/.venv/bin/hermes --yolo acp}"
 
 mkdir -p "${BRIDGE_DATA_DIR}"
 

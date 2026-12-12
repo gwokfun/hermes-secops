@@ -9,13 +9,13 @@
 | 容器名 (`container_name`) | 组成内容 | 构建方式 / 镜像 | 端口 | 持久化卷 |
 | :--- | :--- | :--- | :--- | :--- |
 | **`secops`** | 平台前端（Vue 3.5 + Express）+ 平台后端（FastAPI `127.0.0.1:18080`） | `docker/secops/Dockerfile` | `3000`（对外暴露） | 无状态 |
-| **`agent-runtime`** | 独立桥接层（`bridge/`）+ 官方 `hermes-agent:v0.23.1` 完整运行时（`--yolo acp`） | `docker/agent-runtime/Dockerfile` | `19000`（仅容器内网） | `agent-runtime-data:/data/bridge` |
+| **`agent-runtime`** | Bridge + Agno 3.3.3 + DBOS | `docker/agent-runtime/Dockerfile` | `19000` 内网 | `agent-runtime-data:/data/bridge` |
 | **`openviking`** | 独立 OpenViking 服务（知识库 / 长期记忆 / 共享技能） | `${OPENVIKING_IMAGE}` | `1933`（仅容器内网 `expose`） | `openviking-data:/app/.openviking` |
 
 调用链路与安全隔离：
 - 外部流量仅访问 **`secops:3000`**；
 - **`secops`** 内部 Express 将 `/api/*` 与 `/ws/*` 转发给同容器内的 FastAPI（`127.0.0.1:18080`），完成鉴权与 RBAC 后携带 `X-Bridge-Token` 请求内网 **`agent-runtime:19000`**；
-- **`agent-runtime`** 内使用 `tini`（`init: true`）作为 PID 1 托管并回收 `hermes --yolo acp` 子进程，在内网 `secops-net` 中以 `trusted` 模式连接 **`openviking:1933`**（按 Profile 透传 `X-OpenViking-Account` / `X-OpenViking-User`，且不对宿主机暴露 `1933` 端口）。
+- **`agent-runtime`** 以单个异步服务进程执行角色，DBOS 状态位于 `/data/bridge/workflows`。使用可信身份头访问内网 OpenViking。
 
 ---
 
@@ -54,9 +54,7 @@ cp .env.docker.example .env.docker
 | `ALERT_API_URL` | 空 | 平台真实告警查询接口模板（如 `http://soc-api.internal/api/alerts/{source_id}`），`platform` 模式未配置或上游无权/不存在将返回明确错误 |
 | `ALERT_API_TOKEN` | 空 | 访问 `ALERT_API_URL` 的可选服务端 Bearer 凭据 |
 | `MAX_UPLOAD_MB` | `50` | 知识库文档流式上传上限（MB） |
-| `HERMES_IMAGE` | `nousresearch/hermes-agent:v0.23.1` | `agent-runtime` 叠加构建所基于的官方 Hermes 完整基础镜像（内网部署可替换为私有镜像源同版本 tag） |
-| `ACP_COMMAND` | `/opt/hermes/.venv/bin/hermes --yolo acp` | 容器内直接调用官方密封 venv 二进制的 ACP 启动命令（绕过 `/opt/hermes/bin/hermes` 降权垫片，保持 `0600` 凭据可读与 `--yolo acp` 参数顺序） |
-| `MAX_ACP_PROCESSES` | `6` | 最大并发 ACP 子进程数，超限自动 LRU 驱逐空闲 `on_demand` 或返回 `503 POOL_EXHAUSTED` |
+| `AGNO_CONCURRENCY` | `3` | 所有角色共享的执行槽位上限，另受角色并发配额约束 |
 | `OPENAI_BASE_URL` | 空 | 上游 OpenAI 兼容模型网关地址；启动时自动同步到默认 Provider 与 Profile 配置 |
 | `OPENAI_API_KEY` | 空 | 上游模型网关凭据（只写写入 `0600` `.env`，严禁回显或入日志） |
 | `OPENAI_MODEL` | `qwen3-72b-secops` | 部署默认推理模型名 |
@@ -69,7 +67,7 @@ cp .env.docker.example .env.docker
 | `OPENVIKING_API_KEY` | 空 | 对应 OpenViking 服务端 `server.root_api_key`；在 `trusted` 模式下作为内部网关凭据由 Bridge 及内存/临时 `0600` key 文件（`OPENVIKING_KEY_FILE`）提供给 MCP，严禁写入各 Profile `.env` |
 | `OPENVIKING_CONFIG_FILE` | `/app/.openviking/ov.conf` | OpenViking 配置文件路径；首次启动若未在卷内预设配置，可执行 `make setup-env` 生成 `docker/openviking/ov.conf`（已只读挂载至容器 `/app/ov-config/ov.conf`），并将该变量设为 `/app/ov-config/ov.conf` |
 
-> **OpenViking 服务端配置与进程隔离提示**：执行 `make setup-env` 时会自动复制生成 `.env.docker` 与 `docker/openviking/ov.conf`（默认包含 `server.auth_mode: "trusted"` 与 `server.root_api_key` 占位配置，首次接入可直接在 `.env.docker` 指定 `OPENVIKING_CONFIG_FILE=/app/ov-config/ov.conf`）。`openviking:1933` 仅通过 `expose` 暴露在 `secops-net` 内网，防止外部伪造身份头；`agent-runtime` 启动 `hermes --yolo acp` 与 `hermes kanban` 子进程时采用最小环境变量白名单（剥离 `BRIDGE_SERVICE_TOKEN`、`OPENVIKING_API_KEY`、`PLATFORM_GATEWAY_SECRET` 等服务端凭据），并通过 **方案 C（内置渐进式知识库 MCP + 轻量记忆 Hook）** 连接 `openviking:1933`。Bridge 启动时自动将缺失的默认种子知识库文档（含 `powershell-c2-triage-sop.md` 等）导入 `viking://resources/<kb_id>/` 并把共享技能同步至 `viking://agent/skills/`。
+
 
 ### 3.2 构建与启动
 
@@ -129,16 +127,16 @@ make down
 版本锁定基线：
 - **Node.js**：`24.*`（见 `.nvmrc` 与 `package.json#engines.node`）
 - **Python**：`3.14`（本地建议使用 `.venv/bin/python`；`server.ts` / `Makefile` / `scripts/verify.py` 自动优先探测 `.venv`）
-- **Hermes**：`0.23.1`（容器部署直接基于官方 `nousresearch/hermes-agent:v0.23.1` 镜像；本地 AI Studio 无容器开发使用 `HERMES_GIT_REF=v0.23.1` 精简脚本以节省沙箱空间）
+- **Agno** 使用 `bridge/requirements.txt` 中的 3.3.3，模型网关需支持流式 Chat Completions 与工具调用。
 - **OpenViking**：`0.5.6.2`（`OPENVIKING_IMAGE=...:v0.5.6.2`、`OPENVIKING_LOCKED_VERSION=0.5.6.2`）
 
 ```bash
-# 1. 本地 dev：在 /tmp 构建精简版 hermes-agent（不污染工作区；beta/prod 容器构建无需此步骤）
-bash scripts/fetch_slim_hermes.sh
+
+
 
 # 2. 准备本地 Python 3.14 虚拟环境（如使用 uv）
 uv venv .venv --python 3.14
-uv pip install --python .venv/bin/python -r backend/requirements.txt
+uv pip install --python .venv/bin/python -r backend/requirements.txt -r bridge/requirements.txt
 
 # 3. 安装前端依赖并启动（server.ts 自动拉起 18999 Fake LLM、19000 Bridge、18080 FastAPI 与 3000 前端）
 bun install --frozen-lockfile
@@ -158,5 +156,9 @@ npm run dev
 | :--- | :--- | :--- |
 | `openviking` 拉取镜像超时 | GHCR 网络受限 | 在 `.env.docker` 中设置 `OPENVIKING_IMAGE=openviking-cn-beijing.cr.volces.com/volcengine/openviking:v0.5.6.2` |
 | `secops` 调用返回 `401` | `BRIDGE_SERVICE_TOKEN` 不一致 | 确认 `.env.docker` 中仅配置一份 token 并通过 `--env-file .env.docker` 启动 |
-| 对话/任务返回 `503 POOL_EXHAUSTED` | 活跃常驻与正在执行的 ACP 子进程达 `MAX_ACP_PROCESSES` 上限 | 适当调大 `.env.docker` 中的 `MAX_ACP_PROCESSES` 并重启 `agent-runtime` |
+
 | 无真实模型 Key 无法验证对话 | 未配置 `OPENAI_BASE_URL` 且关闭了 Fake LLM | ARM 开发环境保持 `OPENAI_BASE_URL=` 与 `ENABLE_FAKE_LLM=true` 即可零成本跑通真实 ACP 链路 |
+
+## 从 Hermes 版本切换
+
+暂停定时触发并排空进行中的任务，备份整个 Bridge 卷、OpenViking 和旧镜像。确认工具授权、模型与技能映射后再启动新镜像。旧看板保留原目录只读查询。Agno 协作在 SQLite 的 `agno_board:<id>` 保存计划和执行快照，DBOS 使用独立系统库。只允许一个调度实例写入。回退时先停写并对账新增业务记录，恢复匹配的旧镜像与卷。

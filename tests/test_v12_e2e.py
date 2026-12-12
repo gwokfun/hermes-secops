@@ -83,13 +83,13 @@ async def tc_a1_health(client: httpx.AsyncClient) -> str:
     assert data["version"] == "1.2.0", data
     assert data["bridge_mode"] == "remote", data
     assert str(data.get("python_version", "")).startswith("3.14."), data
-    assert data.get("hermes_locked_version") == "0.23.1", data
+    assert data.get("agno_locked_version") == "3.3.3", data
     assert data.get("openviking_locked_version") == "0.5.6.2", data
     async with httpx.AsyncClient(base_url=BRIDGE_URL, timeout=10.0) as bc:
         bh = (await bc.get("/bridge/health")).json()
         assert bh["status"] == "ok", bh
         assert str(bh.get("python_version", "")).startswith("3.14."), bh
-        assert bh.get("hermes_version") == "0.23.1", bh
+        assert bh.get("agno_version") == "3.3.3", bh
         assert bh.get("openviking_locked_version") == "0.5.6.2", bh
         assert bh.get("openviking_mode") in ("embedded", "remote"), bh
         assert bh.get("openviking_status") in ("embedded", "connected", "unreachable"), bh
@@ -234,7 +234,7 @@ async def tc_b5_restart_and_delete_profile(client: httpx.AsyncClient) -> str:
     rr = await client.post(f"/api/v1/profiles/{slug}/restart")
     assert rr.status_code == 200, rr.text
     rt = rr.json()["profile"]["runtime"]
-    assert rt["status"] == "running" and rt["pid"] is not None, rt
+    assert rt["status"] == "running" and rt["pid"] is None and rt["memory_rss_mb"]==0, rt
 
     dr = await client.delete(f"/api/v1/profiles/{slug}")
     assert dr.status_code == 200, dr.text
@@ -705,7 +705,7 @@ async def tc_c4_ondemand_cold_start(client: httpx.AsyncClient) -> str:
     assert len("".join(deltas)) > 15
     procs = (await client.get("/api/v1/runtime/processes")).json()["items"]
     ops = next(p for p in procs if p["profile"] == "sec-product-ops")
-    assert ops["status"] == "running" and ops["pid"] is not None, ops
+    assert ops["status"] == "running" and ops["pid"] is None and ops["memory_rss_mb"]==0, ops
     return f"saw_agent_starting={saw_starting}, sec-product-ops PID={ops['pid']}, RSS={ops['memory_rss_mb']}MB"
 
 
@@ -1132,7 +1132,7 @@ async def tc_f3_option_c_mcp_kb_probe(client: httpx.AsyncClient) -> str:
 
     full_text = "".join(deltas)
     # In real hermes acp mode, openviking_mcp.py's kb_find is invoked and returns kb-soc-runbooks hits
-    if runner.ctx.get("acp_mode") == "hermes":
+    if runner.ctx.get("acp_mode") == "agno":
         assert any("kb_find" in str(e.get("tool_name", "")) for e in tool_events), (
             f"Expected real Hermes ACP to invoke openviking_mcp kb_find tool, got events: {tool_events}"
         )
@@ -1699,7 +1699,7 @@ async def tc_h2_runtime_processes(client: httpx.AsyncClient) -> str:
         data = r.json()
         assert data.get("openviking", {}).get("mode") in ("embedded", "remote"), data
         running = [p for p in data["items"] if p["status"] in ("running", "pending_recycle")]
-        if running and running[0].get("pid") and running[0].get("memory_rss_mb", 0) > 0:
+        if running and data.get("shared_rss_mb",0)>0:
             break
         recycling = any(
             p.get("tier") == "resident" and p.get("pending_config_change")
@@ -1708,7 +1708,7 @@ async def tc_h2_runtime_processes(client: httpx.AsyncClient) -> str:
         if not recycling:
             break
         await asyncio.sleep(0.4)
-    assert len(running) >= 1 and running[0]["pid"] and running[0]["memory_rss_mb"] > 0, data
+    assert len(running) >= 1 and data["engine"]=="agno" and data["shared_rss_mb"]>0 and all(r["pid"] is None for r in running), data
     return f"running={len(running)}, ov={data['openviking']['mode']}/{data['openviking']['status']}, sample={running[0]['profile']}(PID={running[0]['pid']}, RSS={running[0]['memory_rss_mb']}MB)"
 
 
@@ -1937,6 +1937,34 @@ async def _poll_swarm_until(
         f"Swarm {swarm_id} timed out after {timeout_sec}s waiting for {target_statuses}; "
         f"last_status={last.get('status')}, nodes={[(n['role'], n['status'], n.get('last_failure_error')) for n in last.get('nodes', [])]}"
     )
+
+
+async def tc_agno_skill(client: httpx.AsyncClient) -> str:
+    res = await client.post("/api/v1/single-tasks/execute",
+        json={"agent":"incident-triage","goal":"[skill_probe] 读取时间线技能","title":"vrf-skill-probe"},timeout=45)
+    assert res.status_code == 200, res.text[:300]
+    task = res.json()["task"]
+    source = Path(__file__).resolve().parents[1] / "profiles_catalog/incident-triage/skills/alert-timeline-correlator/SKILL.md"
+    body = source.read_text(encoding="utf-8").split("---", 2)[2].strip()
+    assert task["status"] == "succeeded" and body and body in task["result_text"], task.get("error_code")
+    assert "get_skill_instructions" in task["result_text"]
+    return "verified local SKILL.md via Agno function calling"
+
+
+async def tc_agno_planning(client: httpx.AsyncClient) -> str:
+    payload = dict(title="vrf-自动规划", goal="核对记录并说明缺口", planner="incident-triage",
+                   candidate_profiles=["incident-triage", "biz-consult"], planning_mode="auto",
+                   board_prefix="vrf-auto", idempotency_key=f"vrf-plan-{time.time_ns()}")
+    res = await client.post("/api/v1/swarms/execute", json=payload, timeout=60)
+    assert res.status_code == 200, res.text[:500]
+    board = res.json()["swarm"]
+    assert board["planning_mode"] == "auto" and board["status"] == "completed"
+    workers = [n for n in board["nodes"] if n["role"] == "worker"]
+    assert {n["assignee"] for n in workers} == set(payload["candidate_profiles"])
+    assert all(n["status"] == "done" and len(n["runs"]) == 1 for n in workers)
+    again = await client.post("/api/v1/swarms",json=payload)
+    assert again.json()["swarm"]["id"] == board["id"]
+    return "planner, workers, verification, synthesis and idempotent submit"
 
 
 async def tc_j1_swarm_native_e2e_and_mcp_readonly(client: httpx.AsyncClient) -> str:
@@ -2855,6 +2883,17 @@ async def tc_l2_playbook_dbos_execution_hitl_approval_ws_and_fork_replay(client:
         assert fork_res.status_code == 201, fork_res.text
         fork_run = fork_res.json()["run"]
         assert fork_run.get("forked_from_run_id") == run_id and fork_run["forked_from_step"] == 2, fork_run
+        fork_id = fork_run["id"]
+        for _ in range(30):
+            fork = (await client.get(f"/api/v1/playbooks/runs/{fork_id}")).json()["run"]
+            if fork["status"] not in ("running", "queued"):
+                break
+            await asyncio.sleep(.2)
+        assert fork_id != run_id and fork["status"] in ("succeeded","waiting_approval"), fork["status"]
+        original = (await client.get(f"/api/v1/playbooks/runs/{run_id}")).json()["run"]
+        assert original["status"] == "succeeded"
+        if fork["status"] == "waiting_approval":
+            await client.post(f"/api/v1/playbooks/runs/{fork_id}/cancel")
     finally:
         await client.delete(f"/api/v1/playbooks/{pb_id}")
 
@@ -3510,7 +3549,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-B6", "profile", "Profile 生命周期", "真实原生/Distribution Profile 纳管解绑、派生与分模块上游比对接口校验", tc_b6_profile_native_distribution_and_upstream_sync),
         ("TC-B7", "profile", "Profile 生命周期", "上游分模块选择性同步、Git 快照、本地 MCP/SOUL 保护、RBAC 与忽略/断开血缘校验", tc_b7_profile_upstream_diff_selective_sync_and_rbac),
         ("TC-C1", "chat", "对话与 WS 透传", "告警深链创建会话并预填上下文", tc_c1_deeplink_conversation),
-        ("TC-C2", "chat", "对话与 WS 透传", "真实 Hermes ACP 1:1 WS 流式对话与落盘", tc_c2_ws_streaming_real_acp),
+        ("TC-C2", "chat", "对话与 WS 透传", "Agno 1:1 WS 流式对话与落盘", tc_c2_ws_streaming_real_acp),
         ("TC-C3", "chat", "对话与 WS 透传", "断线重连 after_seq 游标精准补帧", tc_c3_ws_after_seq_replay),
         ("TC-C4", "chat", "对话与 WS 透传", "按需 Profile 冷启动 agent_starting 与拉起", tc_c4_ondemand_cold_start),
         ("TC-C5", "chat", "对话与 WS 透传", "会话归档与活跃列表过滤", tc_c5_archive_conversations),
@@ -3535,7 +3574,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-G9", "task", "统一任务中心", "单次任务同步 API 默认并发 3 限流压测与任务中心前端模块加载", tc_g9_single_task_sync_concurrency_and_ui_modules),
         ("TC-G10", "task", "统一任务中心", "定时任务 Cron 预览、时间宏展开、启停切换与单次/协作手动触发闭环", tc_g10_scheduled_tasks_cron_macros_and_trigger_e2e),
         ("TC-H1", "profile", "运行时运维中心", "模型提供商只写凭据、0600 权限与 Git 忽略", tc_h1_provider_write_only_secret),
-        ("TC-H2", "profile", "运行时运维中心", "ACP 进程池实时 PID 与内存 RSS 监控", tc_h2_runtime_processes),
+        ("TC-H2", "profile", "运行时运维中心", "Agno 共享进程内存与角色隔离", tc_h2_runtime_processes),
         ("TC-H3", "profile", "运行时运维中心", "Git 配置快照生成与一键回滚还原", tc_h3_git_snapshot_rollback),
         ("TC-H4", "profile", "运行时运维中心", "YOLO 权限日志与管理变更审计可读", tc_h4_audits),
         ("TC-H5", "profile", "运行时运维中心", "Agents 启用过滤、Providers 脱敏与停用建会话拦截", tc_h5_agents_providers_and_disabled_conv_guard),
@@ -3544,7 +3583,9 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-I3", "preview", "前端与预览网关", "/@vite/client 无死链 HMR WebSocket 建连校验", tc_i3_vite_client_ws_disabled),
         ("TC-I4", "preview", "前端与预览网关", "反代逐跳头剥离与非 /ws/ 升级 404 防挂起", tc_i4_proxy_headers_and_ws_404_guard),
         ("TC-I5", "preview", "前端与预览网关", "全部 8 个统一页面只读接口零 400 全量巡检", tc_i5_all_seven_pages_zero_400_sweep),
-        ("TC-J1", "swarms", "多智能体协作任务", "原生 Kanban Swarm 全用户一致调用、Profile 权限继承、MCP 调用与结构化验收", tc_j1_swarm_native_e2e_and_mcp_readonly),
+        ("TC-AGNO-SKILL", "kb-skill", "工具与技能", "按需读取角色技能", tc_agno_skill),
+        ("TC-AGNO", "swarms", "多智能体协作任务", "Agno 自动规划与实际分派", tc_agno_planning),
+        ("TC-J1", "swarms", "多智能体协作任务", "DBOS 协作全用户一致调用、Profile 权限继承、MCP 调用与结构化验收", tc_j1_swarm_native_e2e_and_mcp_readonly),
         ("TC-J2", "swarms", "多智能体协作任务", "Swarm 严格取消锁死防重派发与重试恢复验证", tc_j2_swarm_cancel_lock_and_retry),
         ("TC-J3", "swarms", "多智能体协作任务", "非法 done 汇总卡片新建重试与终态无损归档还原", tc_j3_swarm_invalid_synthesizer_retry_and_archive_restore),
         ("TC-J4", "swarms", "多智能体协作任务", "协作任务幂等去重、列表筛选分页、派生继续调查与 400/404/409/503 边界", tc_j4_swarm_list_prefill_idempotency_and_guards),

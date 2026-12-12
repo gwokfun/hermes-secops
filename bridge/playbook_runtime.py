@@ -320,6 +320,9 @@ async def playbook_main_workflow(
     - Child queue concurrency (`_BRANCH_QUEUE.enqueue_async` for `logic_foreach`)
     - Step logging & monotonic `seq` WebSocket event broadcasting
     """
+    # Forked workflows inherit the source arguments, including its business ID.
+    # Use the actual DBOS identity to isolate steps and approval records.
+    run_id = DBOS.workflow_id or run_id
     parsed_dsl, errors = validate_playbook_dsl(dsl_dict)
     if not parsed_dsl or errors:
         err_msg = "; ".join(errors) if errors else "Invalid Playbook DSL"
@@ -527,7 +530,7 @@ async def playbook_main_workflow(
                 )
                 rendered_summary = str(_render_template_value(summary_tpl, ctx))
                 run_meta = storage.get_playbook_run(run_id) or {}
-                approval_record = storage.create_playbook_approval(
+                approval_record = storage.get_playbook_approval(approval_id) or storage.create_playbook_approval(
                     {
                         "id": approval_id,
                         "run_id": run_id,
@@ -774,7 +777,7 @@ class PlaybookRuntimeManager:
             return
 
         if not self._launched:
-            db_dir = Path(os.environ.get("HERMES_DATA_DIR", "/tmp/hermes-data"))
+            db_dir = Path(os.environ.get("HERMES_DATA_DIR", ".runtime_data/bridge"))
             db_dir.mkdir(parents=True, exist_ok=True)
             sqlite_path = db_dir / "dbos_playbooks.sqlite"
             config: DBOSConfig = {
@@ -801,7 +804,7 @@ class PlaybookRuntimeManager:
         if self._launched and _RUNS_QUEUE is not None and _BRANCH_QUEUE is not None:
             return
 
-        db_dir = Path(os.environ.get("HERMES_DATA_DIR", "/tmp/hermes-data"))
+        db_dir = Path(os.environ.get("HERMES_DATA_DIR", ".runtime_data/bridge"))
         db_dir.mkdir(parents=True, exist_ok=True)
         sqlite_path = db_dir / "dbos_playbooks.sqlite"
         config: DBOSConfig = {

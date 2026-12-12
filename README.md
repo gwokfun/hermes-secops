@@ -1,6 +1,6 @@
 # Hermes SecOps Studio (v1.2)
 
-基于 **Vue 3.5 + TinyRobot** 交互范式的安全运营多智能体平台，围绕 **1 Agent = 1 Hermes Profile** 架构，通过独立桥接层驱动真实 `hermes-agent`（ACP JSON-RPC 2.0 over stdio），并集成 **OpenViking** 知识库、长期记忆与共享技能体系。
+主平台采用 Vue、FastAPI、Agno 3.3.3 与 DBOS。角色共享 Bridge 进程，通过 OpenViking 管理知识和长期记忆。参见[迁移设计](docs/agno-runtime-plan-v1.md)、[需求说明](docs/agno-runtime-prd-v1.md)、[验证记录](docs/agno-runtime-verification-v1.md)和[部署说明](docs/container-deployment.md)。
 
 ---
 
@@ -8,13 +8,13 @@
 
 | 模块 | 能力说明 |
 | :--- | :--- |
-| **对话工作台** | 告警深链建会话、WebSocket 1:1 透传真实 ACP 流式输出、断线 `after_seq` 游标无损补帧、按需 Profile 自动冷启动、研判方案导出（支持 Google Drive） |
-| **智能体管理** | 1 Agent = 1 Profile 生命周期管理、在线编辑 `AGENTS.md` / `SOUL.md` 落盘、`resident` / `on_demand` 启动策略、高危工具变更审计与立即重启 |
-| **共享技能库** | OpenViking 共享技能在线 CRUD、Profile 级一键镜像同步至 `HERMES_HOME/skills/` |
+| **对话工作台** | 告警深链建会话、WebSocket 1:1 透传 Agno 流式输出、断线 `after_seq` 游标无损补帧、按需 Profile 自动冷启动、研判方案导出（支持 Google Drive） |
+| **智能体管理** | 1 Agent = 1 Profile 生命周期管理、在线编辑 `AGENTS.md` / `SOUL.md` 落盘、`resident` / `on_demand` 启动策略、工具变更审计与配置重载 |
+| **共享技能库** | OpenViking 共享技能在线 CRUD、Profile 级一键镜像同步至 `角色 skills/` |
 | **工具与 MCP** | 全局内置工具风险等级与默认策略维护、Profile 级 MCP 新增（只写凭据脱敏）、连通测试与跨 Profile 复制 |
 | **知识库与记忆** | OpenViking 知识库流式上传（≤50MB）、重索引与召回调试、按智能体隔离的长期记忆查看 |
 | **单次任务调试台** | 幂等去重（`202 -> 200`）、结构化 `output_schema` JSON 校验（失败准确返回 `SCHEMA_PARSE_FAILED`）、超时自动取消（`EXECUTION_TIMEOUT`） |
-| **运行时运维中心** | 模型提供商只写凭据（`.env` 0600 权限且排除 Git）、ACP 进程池实时 PID/RSS 监控、Git 配置快照与一键回滚、YOLO 权限与管理变更审计 |
+| **运行时运维中心** | 模型提供商只写凭据（`.env` 0600 权限且排除 Git）、Agno 共享内存与角色活动监控、Git 配置快照与一键回滚、工具权限与管理变更审计 |
 
 ---
 
@@ -24,13 +24,13 @@
 浏览器 ──► secops (:3000 Express/Vue + 127.0.0.1:18080 FastAPI 平台后端)
               │ HTTP / WS 1:1 透传 (X-Bridge-Token)
               ▼
-         agent-runtime (:19000 Agent-Bridge + 精简 hermes --yolo acp 子进程池)
+         agent-runtime (:19000 Agent-Bridge + Agno + DBOS)
               │
               ▼
          openviking (:1933 知识库 / 长期记忆 / 共享技能)
 ```
 
-![Hermes SecOps Studio 整体架构图](docs/images/hermes-secops-architecture.jpg)
+[运行时架构图](docs/agno-runtime-plan-v1.md)
 
 ![方案 C 渐进式推理与记忆闭环流程图](docs/images/option-c-workflow.jpg)
 
@@ -39,7 +39,7 @@
 ├── src/                      # Vue 3.5 + TinyRobot + Tailwind CSS 前端
 ├── server.ts                 # Express 代理与 SPA 宿主（开发挂 Vite，生产托管 dist/）
 ├── backend/                  # 极简 FastAPI 平台后端（鉴权、RBAC、API/WS 透传）
-├── bridge/                   # 独立 Runtime Agent-Bridge（ACP 进程池、Git 快照、SQLite）
+├── bridge/                   # 独立 Runtime Agent-Bridge（Agno 执行器、Git 快照、SQLite）
 ├── docker/                   # secops 与 agent-runtime 多架构 Dockerfile 及入口脚本
 ├── docker-compose.arm64.yml  # ARM64 开发环境三容器编排
 ├── docker-compose.amd64.yml  # AMD64 生产/服务器三容器编排（与 ARM64 仅平台不同）
@@ -71,7 +71,7 @@ docker compose --env-file .env.docker -f docker-compose.amd64.yml up -d --build
 ### 方式二：本地无容器开发运行
 
 ```bash
-make setup        # 一键初始化 .env、npm 依赖、/tmp 精简 hermes-agent 与 .pydeps 校验
+make setup        # 一键初始化 .env、npm 依赖、Agno 与 .pydeps 校验
 make dev          # 启动统一开发服务（3000 前端 + 18080 后端 + 19000 Bridge + 18999 Fake LLM）
 # make dev-ov     # 或直连已启动的 OpenViking 容器（1933）
 # make dev-stage2 # 或无前端精简后端联调栈

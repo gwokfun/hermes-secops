@@ -230,7 +230,7 @@ function openConfigDrawer(p: ProfileItem) {
   editingProfileName.value = p.name;
   configTab.value = 'basic';
   pendingRestartBanner.value = p.runtime.pending_config_change
-    ? '该 Profile 存在待生效配置，将在会话排空后生效或点击下方立即重启。'
+    ? '该 Profile 存在待生效配置，将在会话排空后生效或点击下方立即重载。'
     : null;
   configForm.value = {
     display_name: p.display_name,
@@ -482,7 +482,7 @@ async function handleSaveConfig() {
       p.name === profile.name ? profile : p
     );
     pendingRestartBanner.value =
-      '已保存并自动记录 Git 快照与审计；配置将于该 Agent 下次启动/会话排空后生效，或点击“立即重启生效”。';
+      '已保存并自动记录 Git 快照与审计；配置将于该 Agent 下次启动/会话排空后生效，或点击“立即重载配置”。';
     emit('toast', `Profile [${profile.name}] 配置已保存`, 'success');
   } catch (err) {
     emit('toast', err instanceof Error ? err.message : '保存失败', 'warn');
@@ -503,7 +503,7 @@ async function handleSyncSharedSkills() {
     profiles.value = profiles.value.map((p) =>
       p.name === res.profile.name ? res.profile : p
     );
-    pendingRestartBanner.value = `已完成共享技能镜像同步（快照 ${res.snapshot_id}），将于下次重启或排空后生效。`;
+    pendingRestartBanner.value = `已完成共享技能镜像同步（快照 ${res.snapshot_id}），将于下次重载或排空后生效。`;
     emit('toast', `已同步 ${res.synced_skills.length} 个 OpenViking 共享技能`, 'success');
   } catch (err) {
     emit('toast', err instanceof Error ? err.message : '同步失败', 'warn');
@@ -532,11 +532,11 @@ async function executeRestartProfile(name: string) {
     }
     emit(
       'toast',
-      `Profile [${name}] ACP 进程已重启生效（新 PID ${profile.runtime.pid}）`,
+      `Profile [${name}] 配置已重新加载`,
       'success'
     );
   } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '重启失败', 'warn');
+    emit('toast', err instanceof Error ? err.message : '重载失败', 'warn');
   }
 }
 
@@ -600,7 +600,7 @@ onMounted(() => {
           智能体管理（1 Agent = 1 Hermes Profile）
         </h1>
         <p class="text-[12.5px] text-slate-500 dark:text-slate-400 mt-0.5">
-          配置事实源位于 Hermes Profile（Dashboard API 代理 + Git 快照兜底）；所有变更在会话排空或手动重启 ACP 进程后生效。
+          每个角色独立配置模型、工具、技能与知识库。角色共享 Agno 运行时，修改后用于新的执行。
         </p>
       </div>
       <div class="flex items-center gap-2">
@@ -661,7 +661,7 @@ onMounted(() => {
                         : 'bg-slate-100 text-slate-600 dark:bg-[#242a38] dark:text-slate-300',
                     ]"
                   >
-                    {{ p.tier === 'resident' ? '常驻档' : '按需档' }}
+                    {{ p.tier === 'resident' ? '预加载' : '按需档' }}
                   </span>
                 </div>
                 <div class="text-[11.5px] font-mono text-slate-400 truncate">
@@ -706,9 +706,9 @@ onMounted(() => {
               <span class="font-medium">
                 {{
                   p.runtime.status === 'running'
-                    ? `运行中 (PID ${p.runtime.pid})`
+                    ? '已加载'
                     : p.runtime.status === 'pending_recycle'
-                      ? '待排空重启生效'
+                      ? '等待当前执行结束'
                       : '未启动（空闲已回收）'
                 }}
               </span>
@@ -760,7 +760,7 @@ onMounted(() => {
               class="font-medium underline shrink-0"
               @click="requestRestartProfile(p)"
             >
-              立即重启生效
+              立即重载配置
             </button>
           </div>
 
@@ -799,7 +799,7 @@ onMounted(() => {
               <button
                 type="button"
                 class="h-8 px-2 rounded text-[12px] text-slate-500 hover:bg-slate-100 dark:hover:bg-[#222733]"
-                title="立即重启 ACP 进程"
+                title="立即重载配置"
                 @click="requestRestartProfile(p)"
               >
                 <RotateCcw class="w-3.5 h-3.5" />
@@ -1104,13 +1104,13 @@ onMounted(() => {
 
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label class="block text-[12px] font-medium mb-1">ACP 进程档位</label>
+                <label class="block text-[12px] font-medium mb-1">配置加载方式</label>
                 <select
                   v-model="createForm.tier"
                   class="w-full h-9 px-2.5 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d]"
                 >
-                  <option value="on_demand">按需拉起（空闲自动回收）</option>
-                  <option value="resident">常驻档（免冷启动）</option>
+                  <option value="on_demand">按需加载</option>
+                  <option value="resident">启动时加载</option>
                 </select>
               </div>
               <div>
@@ -1313,7 +1313,7 @@ onMounted(() => {
               配置能力 · {{ editingProfile.display_name }} ({{ editingProfile.name }})
             </h2>
             <p class="text-[12px] text-slate-500">
-              变更自动走 Git 快照 + mgmt_audit；保存 ≠ 立即生效，需会话排空或立即重启 ACP 进程
+              保存时记录 Git 快照和审计。新执行使用更新后的配置。
             </p>
           </div>
           <div class="flex items-center gap-2 shrink-0">
@@ -1365,7 +1365,7 @@ onMounted(() => {
             class="px-3 py-1 rounded bg-amber-600 hover:bg-amber-700 text-white text-[12px] font-medium shrink-0"
             @click="requestRestartProfile(editingProfile)"
           >
-            立即重启生效
+            立即重载配置
           </button>
         </div>
 
@@ -1441,13 +1441,13 @@ onMounted(() => {
             </div>
             <div class="grid grid-cols-2 gap-3">
               <div>
-                <label class="block text-[12px] font-medium mb-1">ACP 进程档位</label>
+                <label class="block text-[12px] font-medium mb-1">配置加载方式</label>
                 <select
                   v-model="configForm.tier"
                   class="w-full h-9 px-2.5 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d]"
                 >
-                  <option value="resident">常驻档（高频 Agent 免冷启动）</option>
-                  <option value="on_demand">按需档（空闲 15 分钟自动回收）</option>
+                  <option value="resident">启动时加载</option>
+                  <option value="on_demand">按需加载</option>
                 </select>
               </div>
               <div>
@@ -1690,10 +1690,10 @@ onMounted(() => {
         <div class="flex items-start gap-3">
           <AlertTriangle class="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
           <div>
-            <h3 class="text-[15px] font-semibold">确认立即重启 ACP 进程？</h3>
+            <h3 class="text-[15px] font-semibold">确认立即重载配置？</h3>
             <p class="text-[13px] text-slate-600 dark:text-slate-300 mt-1.5 leading-5">
               Profile <strong>{{ restartConfirmTarget.display_name }}</strong> 当前仍有
-              <strong>{{ restartConfirmTarget.runtime.active_sessions }}</strong> 个活跃会话。立即重启会中断正在进行的回合（历史消息保留在 SQLite），确认继续？
+              <strong>{{ restartConfirmTarget.runtime.active_sessions }}</strong> 个活跃会话。立即重载会中断正在进行的回合（历史消息保留在 SQLite），确认继续？
             </p>
           </div>
         </div>
@@ -1710,7 +1710,7 @@ onMounted(() => {
             class="h-9 px-4 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-[13px] font-medium"
             @click="executeRestartProfile(restartConfirmTarget.name)"
           >
-            确认立即重启
+            确认立即重载
           </button>
         </div>
       </div>

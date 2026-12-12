@@ -13,7 +13,6 @@ const BRIDGE_HOST = '127.0.0.1';
 const BRIDGE_PORT = Number(process.env.BRIDGE_PORT || 19000);
 const FAKE_LLM_PORT = Number(process.env.FAKE_LLM_PORT || 18999);
 const LOCAL_MCP_GATEWAY_PORT = Number(process.env.LOCAL_MCP_GATEWAY_PORT || 19100);
-const SLIM_HERMES_BIN = '/tmp/hermes-venv/bin/hermes';
 const IS_PLATFORM_AUTH =
   (process.env.AUTH_MODE || (process.env.NODE_ENV === 'production' ? 'platform' : 'dev'))
     .trim()
@@ -22,12 +21,7 @@ const GATEWAY_SHARED_SECRET = (process.env.PLATFORM_GATEWAY_SECRET || '').trim()
 
 const SHOULD_SPAWN_LOCAL_BRIDGE =
   process.env.BRIDGE_MODE !== 'mock' && !process.env.BRIDGE_BASE_URL;
-const HAS_REAL_HERMES = fs.existsSync(SLIM_HERMES_BIN);
-const SHOULD_SPAWN_FAKE_LLM =
-  SHOULD_SPAWN_LOCAL_BRIDGE &&
-  HAS_REAL_HERMES &&
-  !process.env.OPENAI_BASE_URL &&
-  !process.env.ACP_COMMAND;
+const SHOULD_SPAWN_FAKE_LLM = SHOULD_SPAWN_LOCAL_BRIDGE && !process.env.OPENAI_BASE_URL;
 const SHOULD_SPAWN_LOCAL_MCP_GATEWAY =
   SHOULD_SPAWN_LOCAL_BRIDGE && !process.env.MCP_GATEWAY_URL;
 
@@ -49,7 +43,7 @@ function hasPythonRuntime(): boolean {
   try {
     const check = spawnSync(
       resolvePythonBin(),
-      ['-c', 'import fastapi, uvicorn, pydantic, httpx'],
+      ['-c', SHOULD_SPAWN_LOCAL_BRIDGE ? "import fastapi, uvicorn, pydantic, httpx, agno" : "import fastapi, uvicorn, pydantic, httpx"],
       {
         cwd: process.cwd(),
         env: {
@@ -73,8 +67,8 @@ function bootstrapPythonRuntimeInBackground(onReady: () => Promise<void>): void 
   const cmd = [
     'mkdir -p /tmp/uv-bin',
     '[ -x /tmp/uv-bin/uv ] || curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/tmp/uv-bin INSTALLER_NO_MODIFY_PATH=1 sh',
-    'UV_PYTHON_INSTALL_DIR=/tmp/uv-python UV_CACHE_DIR=/tmp/uv-cache /tmp/uv-bin/uv venv .venv --python 3.14',
-    'UV_CACHE_DIR=/tmp/uv-cache /tmp/uv-bin/uv pip install --python .venv/bin/python -r backend/requirements.txt',
+    'UV_PYTHON_INSTALL_DIR=/tmp/uv-python UV_CACHE_DIR=/tmp/uv-cache /tmp/uv-bin/uv venv --allow-existing .venv --python 3.14',
+    'UV_CACHE_DIR=/tmp/uv-cache /tmp/uv-bin/uv pip install --python .venv/bin/python -r backend/requirements.txt -r bridge/requirements.txt',
   ].join(' && ');
   const proc = spawn('bash', ['-lc', cmd], {
     cwd: process.cwd(),
@@ -198,9 +192,6 @@ function startLocalMcpGateway(): void {
 }
 
 function startLocalAgentBridge(): void {
-  const effectiveAcpCommand =
-    process.env.ACP_COMMAND ??
-    (HAS_REAL_HERMES ? `${SLIM_HERMES_BIN} --yolo acp` : '');
   const effectiveMcpGatewayUrl =
     process.env.MCP_GATEWAY_URL ||
     (SHOULD_SPAWN_LOCAL_MCP_GATEWAY
@@ -231,7 +222,7 @@ function startLocalAgentBridge(): void {
         BRIDGE_HOST,
         BRIDGE_PORT: String(BRIDGE_PORT),
         BRIDGE_SERVICE_TOKEN: process.env.BRIDGE_SERVICE_TOKEN || 'dev-bridge-token',
-        ACP_COMMAND: effectiveAcpCommand,
+        AGNO_TELEMETRY: "false",
         OPENAI_BASE_URL:
           process.env.OPENAI_BASE_URL || `http://${BRIDGE_HOST}:${FAKE_LLM_PORT}/v1`,
         OPENAI_API_KEY: process.env.OPENAI_API_KEY || 'sk-stage2-local-dummy',
@@ -412,7 +403,7 @@ function proxyHttpToFastApi(req: express.Request, res: express.Response): void {
 }
 
 async function launchPythonServices(): Promise<void> {
-  if (SHOULD_SPAWN_FAKE_LLM && fs.existsSync(SLIM_HERMES_BIN)) {
+  if (SHOULD_SPAWN_FAKE_LLM) {
     startFakeOpenAiServer();
     await waitForHttpReady(
       `http://${BRIDGE_HOST}:${FAKE_LLM_PORT}/v1/models`,

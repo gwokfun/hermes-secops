@@ -286,7 +286,7 @@ async function handleSubmit() {
       idempotency_key: idempotencyKey.value.trim() || undefined,
       timeout_sec: Math.max(5, Math.min(3600, Number(timeoutSec.value) || 600)),
     });
-    emit('toast', '单次任务已提交到 Bridge ACP 队列', 'success');
+    emit('toast', '单次任务已提交到 Agno 队列', 'success');
     emit('created', res.task);
   } catch (err) {
     formError.value = err instanceof Error ? err.message : '提交单次任务失败';
@@ -315,7 +315,7 @@ async function handleSubmit() {
               新建单次任务
             </h2>
             <p class="text-[11.5px] text-slate-500 dark:text-slate-400">
-              单智能体 Bridge ACP 单次执行 · 支持模板变量替换与并发排队（默认超时 600s）
+              单智能体 Agno 单次执行 · 支持模板变量替换与并发排队（默认超时 600s）
             </p>
           </div>
           <button

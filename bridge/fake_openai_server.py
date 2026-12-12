@@ -41,6 +41,17 @@ def _extract_last_user_prompt(messages: List[Dict[str, Any]]) -> str:
 
 
 def _build_reply_text(model: str, user_text: str) -> str:
+    match = re.search(r"<!-- criteria_spec (.*?) -->", user_text)
+    if match:
+        criteria = json.loads(match[1])
+        if "可用执行者 " in user_text:
+            profiles = json.loads(user_text.split("可用执行者 ")[1].splitlines()[0])
+            return json.dumps({"nodes":[dict(id=str(i),profile=p,title="核对资料 "+p,depends_on=[],
+                                criteria=[c["id"] for c in criteria]) for i,p in enumerate(list(profiles)[:2])]},ensure_ascii=False)
+        if "本节点职责 汇总报告" in user_text:
+            if "[sim:bad_swarm_json]" in user_text and "RETRY_SYNTHESIZER" not in user_text:
+                return "invalid report"
+            return _build_swarm_synthesizer_result(user_text)
     if "[sim:bad_json]" in user_text or "[simulate_schema_error]" in user_text:
         return "非结构化文本回复：当前模拟模型未返回合法 JSON 格式（用于触发 SCHEMA_PARSE_FAILED 校验）。"
 
@@ -93,10 +104,10 @@ def _build_reply_text(model: str, user_text: str) -> str:
         return json.dumps(payload, ensure_ascii=False)
 
     return (
-        f"### Stage 2 真实 Hermes ACP 离线联调回复\n\n"
+        f"### Agno 离线联调回复\n\n"
         f"- **命中模型**：`{model}`（本地零费用 Fake OpenAI 端点）\n"
         f"- **收到提问**：`{user_text[:100]}`\n"
-        f"- **联调结论**：真实 `hermes --yolo acp` 子进程已完成请求路由、Profile 加载与流式输出验证。\n"
+        f"- **联调结论**：Agno 运行时已完成请求路由、Profile 加载与流式输出验证。\n"
     )
 
 
@@ -480,7 +491,14 @@ async def chat_completions(request: Request):
         return StreamingResponse(done_sse(), media_type="text/event-stream")
 
     # Turn 1 of [kb_probe]: trigger real Hermes ACP -> MCP stdio tool call (kb_find)
-    if "[kb_probe]" in user_text and last_msg.get("role") != "tool" and kb_find_tool:
+    if "[skill_probe]" in user_text and not called_tools and _find_tool_name(tools, "get_skill_instructions"):
+        return _build_tool_call_response(comp_id=comp_id,created=created,model=model,stream=stream,
+            call_id=f"call_skill_{uuid.uuid4().hex[:8]}",tool_name="get_skill_instructions",
+            tool_args=json.dumps({"skill_name":"alert-timeline-correlator"}))
+    worker = "本节点职责 " in user_text and "本节点职责 汇总报告" not in user_text and "本节点职责 交叉核验" not in user_text
+    if worker and "[sim:swarm_slow]" in user_text and not called_tools:
+        await asyncio.sleep(15)
+    if (worker or "[kb_probe]" in user_text) and last_msg.get("role") != "tool" and kb_find_tool:
         tool_args = json.dumps({"query": "powershell c2", "limit": 3}, ensure_ascii=False)
         if not stream:
             return JSONResponse(
@@ -589,9 +607,9 @@ async def chat_completions(request: Request):
     if last_msg.get("role") == "tool":
         tool_out = str(last_msg.get("content") or "")
         reply_text = (
-            f"### Option C OpenViking MCP 渐进式检索联调结论\n\n"
-            f"- **模型**：`{model}`（已完成 MCP `kb_find` 工具调用回合）\n"
-            f"- **MCP 工具返回片段**：\n```json\n{tool_out[:900]}\n```\n"
+            f"### Agno 工具调用结果\n\n"
+            f"- **模型**：`{model}`（已完成 `{called_tools[-1] if called_tools else "tool"}` 工具调用回合）\n"
+            f"- **工具返回片段**：\n```json\n{tool_out[:900]}\n```\n"
         )
     else:
         reply_text = _build_reply_text(model, user_text)

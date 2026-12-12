@@ -51,6 +51,7 @@ RUN uv venv /opt/venv --python 3.14 && \
 COPY --from=frontend-builder /build/dist ./dist
 COPY --from=frontend-builder /build/dist-server/server.mjs ./dist-server/server.mjs
 COPY backend ./backend
+COPY bridge ./bridge
 
 ENV PATH="/opt/venv/bin:${PATH}" \
     NODE_ENV="production" \
@@ -59,7 +60,6 @@ ENV PATH="/opt/venv/bin:${PATH}" \
     BRIDGE_BASE_URL="http://agent-runtime:19000" \
     AUTH_MODE="platform" \
     MAX_UPLOAD_MB="50" \
-    HERMES_LOCKED_VERSION="0.23.1" \
     OPENVIKING_LOCKED_VERSION="0.5.6.2" \
     PYTHONUNBUFFERED="1"
 

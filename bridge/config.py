@@ -73,15 +73,10 @@ def load_bridge_settings() -> BridgeSettings:
     openviking_dir = data_dir / "openviking"
     db_path = data_dir / "bridge.db"
 
-    raw_acp_cmd = os.getenv("ACP_COMMAND", "").strip()
-    if raw_acp_cmd:
-        acp_command = raw_acp_cmd
-        acp_mode = "hermes" if "hermes" in raw_acp_cmd else "custom"
-    else:
-        acp_command = f"{sys.executable} -u -m bridge.fake_acp_server"
-        acp_mode = "fake"
-
-    max_processes = max(1, int(os.getenv("MAX_ACP_PROCESSES", "6")))
+    raw_acp_cmd = ""
+    acp_command = "in-process"
+    acp_mode = "agno"
+    max_processes = max(1, int(os.getenv("AGNO_CONCURRENCY", "3")))
     idle_timeout_min = max(1, int(os.getenv("IDLE_TIMEOUT_MIN", "30")))
     cold_start_timeout_sec = max(5.0, float(os.getenv("ACP_COLD_START_TIMEOUT_SEC", "30")))
     hermes_version = os.getenv("HERMES_LOCKED_VERSION", "0.23.1").strip() or "0.23.1"

@@ -371,7 +371,7 @@ function handleUseCurrentTemplate() {
               单次任务模板管理
             </h2>
             <p class="text-[12px] text-slate-500 dark:text-slate-400 truncate">
-              沉淀单智能体 Bridge ACP 标准化流程与 <code v-pre class="font-mono">{{var}}</code> 预设变量 · 供控制台、定时调度与同步 API 调用复用
+              沉淀单智能体 Agno 标准化流程与 <code v-pre class="font-mono">{{var}}</code> 预设变量 · 供控制台、定时调度与同步 API 调用复用
             </p>
           </div>
           <button

@@ -39,9 +39,10 @@ const providers = ref<ProviderItem[]>([]);
 const profiles = ref<ProfileItem[]>([]);
 const processes = ref<RuntimeProcessItem[]>([]);
 const runtimeMeta = ref({
+  rss: 0,
   max_processes: 6,
   idle_timeout_min: 15,
-  hermes_version: '0.23.1',
+  hermes_version: 'Agno',
   openviking_mode: 'embedded',
   openviking_status: 'embedded',
 });
@@ -83,6 +84,7 @@ async function loadAll() {
     profiles.value = profRes.items;
     processes.value = procRes.items;
     runtimeMeta.value = {
+      rss: Number((procRes as { shared_rss_mb?: number }).shared_rss_mb || 0),
       max_processes: procRes.max_processes,
       idle_timeout_min: procRes.idle_timeout_min,
       hermes_version: procRes.hermes_version,
@@ -135,7 +137,7 @@ async function handleApplySecret() {
 async function handleRestartProcess(profileName: string) {
   try {
     await platformApi.restartProfile(profileName);
-    emit('toast', `已重启 Profile [${profileName}] 的 ACP 进程`, 'success');
+    emit('toast', `已重新加载 Profile [${profileName}] 的配置`, 'success');
     loadAll();
   } catch (err) {
     emit('toast', err instanceof Error ? err.message : '重启失败', 'warn');
@@ -172,10 +174,10 @@ onMounted(() => {
     >
       <div>
         <h1 class="text-[16px] font-semibold">
-          模型凭据与 Runtime 运维中心（Hermes {{ runtimeMeta.hermes_version }}）
+          模型凭据与 Runtime 运维中心（{{ runtimeMeta.hermes_version }}）
         </h1>
         <p class="text-[12.5px] text-slate-500 dark:text-slate-400 mt-0.5">
-          模型凭据只写不回显（落各 Profile 600 权限 .env）；统一观测 Runtime 容器 ACP 进程池、Git 快照回滚与 YOLO 全量审计。
+          模型凭据只写不回显（落各 Profile 600 权限 .env）；统一观测 Runtime 容器 共享运行时、Git 快照与工具调用审计。
         </p>
       </div>
       <button
@@ -195,9 +197,9 @@ onMounted(() => {
       <button
         v-for="tab in [
           { id: 'providers', label: '模型与凭据下发', icon: KeyRound },
-          { id: 'runtime', label: 'ACP 进程池监控', icon: Cpu },
+          { id: 'runtime', label: 'Agno 运行监控', icon: Cpu },
           { id: 'snapshots', label: 'Git 配置快照与回滚', icon: History },
-          { id: 'audit', label: 'YOLO 权限与变更审计', icon: ShieldCheck },
+          { id: 'audit', label: '工具与变更审计', icon: ShieldCheck },
         ] as const"
         :key="tab.id"
         type="button"
@@ -284,22 +286,22 @@ onMounted(() => {
       <div v-else-if="activeTab === 'runtime'" class="max-w-6xl mx-auto space-y-4">
         <div class="grid grid-cols-1 sm:grid-cols-4 gap-3.5">
           <div class="rounded-xl bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] p-4">
-            <div class="text-[12px] text-slate-500">运行中 ACP 进程 / 上限</div>
+            <div class="text-[12px] text-slate-500">会话与任务 / 并发上限</div>
             <div class="text-[22px] font-semibold mt-1 font-mono">
-              {{ processes.filter((p) => p.status !== 'stopped').length }} /
+              {{ processes.reduce((n,p) => n + p.active_tasks + p.active_sessions, 0) }} /
               {{ runtimeMeta.max_processes }}
             </div>
           </div>
           <div class="rounded-xl bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] p-4">
-            <div class="text-[12px] text-slate-500">空闲回收阈值</div>
+            <div class="text-[12px] text-slate-500">已配置角色</div>
             <div class="text-[22px] font-semibold mt-1 font-mono">
-              {{ runtimeMeta.idle_timeout_min }} min
+              {{ processes.length }}
             </div>
           </div>
           <div class="rounded-xl bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] p-4">
-            <div class="text-[12px] text-slate-500">容器总 ACP RSS 占用</div>
+            <div class="text-[12px] text-slate-500">共享进程 RSS</div>
             <div class="text-[22px] font-semibold mt-1 font-mono">
-              {{ processes.reduce((acc, p) => acc + p.memory_rss_mb, 0) }} MB
+              {{ runtimeMeta.rss.toFixed(1) }} MiB
             </div>
           </div>
           <div class="rounded-xl bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] p-4">
@@ -320,9 +322,9 @@ onMounted(() => {
               <tr>
                 <th class="px-4 py-2.5 font-medium">Profile</th>
                 <th class="px-4 py-2.5 font-medium">档位</th>
-                <th class="px-4 py-2.5 font-medium">进程状态 / PID</th>
+                <th class="px-4 py-2.5 font-medium">角色状态</th>
                 <th class="px-4 py-2.5 font-medium">活跃会话 / 任务</th>
-                <th class="px-4 py-2.5 font-medium">内存 RSS</th>
+                <th class="px-4 py-2.5 font-medium">执行方式</th>
                 <th class="px-4 py-2.5 font-medium">最近活跃</th>
                 <th class="px-4 py-2.5 font-medium text-right">操作</th>
               </tr>
@@ -354,7 +356,7 @@ onMounted(() => {
                 <td class="px-4 py-3 font-mono">
                   {{ proc.active_sessions }} 会话 / {{ proc.active_tasks }} 任务 (上限 {{ proc.task_concurrency_limit }})
                 </td>
-                <td class="px-4 py-3 font-mono">{{ proc.memory_rss_mb }} MB</td>
+                <td class="px-4 py-3 font-mono">进程内</td>
                 <td class="px-4 py-3 text-slate-500">{{ proc.last_active_at }}</td>
                 <td class="px-4 py-3 text-right">
                   <button
@@ -363,7 +365,7 @@ onMounted(() => {
                     @click="handleRestartProcess(proc.profile)"
                   >
                     <RotateCcw class="w-3 h-3" />
-                    重启生效
+                    重载配置
                   </button>
                 </td>
               </tr>
@@ -377,7 +379,7 @@ onMounted(() => {
         <div
           class="p-3 rounded-lg bg-slate-100 dark:bg-[#191d27] text-[12.5px] text-slate-600 dark:text-slate-300"
         >
-          每次配置写操作或共享技能镜像同步前，桥接层均对 <code>profiles</code> 目录做一次独立 Git 快照（保留 ≥ 30 天）；回滚将检出指定快照并回收全部相关 ACP 进程。
+          每次配置写操作或共享技能镜像同步前，桥接层均对 <code>profiles</code> 目录做一次独立 Git 快照（保留 ≥ 30 天）；回滚将检出指定快照并刷新相关角色配置。
         </div>
 
         <div
@@ -429,7 +431,7 @@ onMounted(() => {
             ]"
             @click="auditSubTab = 'permission'"
           >
-            YOLO 工具放行审计（permission_log · {{ permissionLogs.length }}）
+            工具调用审计（permission_log · {{ permissionLogs.length }}）
           </button>
           <button
             type="button"
@@ -475,7 +477,7 @@ onMounted(() => {
                 </td>
                 <td class="px-4 py-2.5">
                   <span class="px-1.5 py-0.5 rounded text-[11px] bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">
-                    YOLO 放行 · {{ log.risk_level }}
+                    工具调用 · {{ log.risk_level }}
                   </span>
                 </td>
               </tr>
@@ -614,7 +616,7 @@ onMounted(() => {
             <h3 class="text-[15px] font-semibold">确认回滚配置快照？</h3>
             <p class="text-[13px] text-slate-600 dark:text-slate-300 mt-1.5 leading-5">
               将把 <code>profiles</code> 目录检出至快照
-              <strong>{{ rollbackTarget.id }}</strong>（<code>git:{{ rollbackTarget.commit_hash }}</code>），并自动回收重启全部受影响的活跃 ACP 进程。
+              <strong>{{ rollbackTarget.id }}</strong>（<code>git:{{ rollbackTarget.commit_hash }}</code>），并自动重新加载受影响的角色。
             </p>
           </div>
         </div>

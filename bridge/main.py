@@ -149,6 +149,7 @@ async def _schedule_swarm_trigger(payload: Dict[str, Any]) -> Dict[str, Any]:
             scope=custom.get("scope"),
             criteria=custom.get("criteria"),
             workers=custom.get("workers"),
+            planning_mode=custom.get("planning_mode"), planner=custom.get("planner"), candidate_profiles=custom.get("candidate_profiles"),
             verifier=custom.get("verifier"),
             synthesizer=custom.get("synthesizer"),
             timeout_sec=payload.get("timeout_sec"),
@@ -203,13 +204,13 @@ async def lifespan(_app: FastAPI):
     asyncio.create_task(process_pool.startup_residents())
     asyncio.create_task(openviking_client.ensure_remote_bootstrap())
     asyncio.create_task(_sync_mcp_gateway_catalog())
-    swarm_service.start_background_dispatcher()
     playbook_runtime.bind_dependencies(
         runs_service=runs_service,
         swarm_service=swarm_service,
         mcp_gateway_client=mcp_gateway_client,
     )
     await playbook_runtime.startup()
+    swarm_service.start_background_dispatcher()
     scheduler_service.bind_executors(
         single_trigger=_schedule_single_trigger,
         swarm_trigger=_schedule_swarm_trigger,
@@ -514,7 +515,7 @@ async def bridge_health():
         "service": "agent-bridge",
         "version": "1.2.0",
         "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
-        "hermes_version": bridge_settings.hermes_version,
+        "engine": "agno", "agno_version": "3.3.3",
         "openviking_locked_version": bridge_settings.openviking_locked_version,
         "acp_mode": bridge_settings.acp_mode,
         "acp_command": bridge_settings.acp_command,
@@ -710,7 +711,7 @@ async def ws_conversation(
             "seq": conv["last_seq"],
             "type": "status",
             "state": "ready",
-            "message": f"已连接独立 Agent-Bridge（ACP 模式：{bridge_settings.acp_mode}）",
+            "message": f"已连接独立 Agent-Bridge（运行模式：{bridge_settings.acp_mode}）",
         }
     )
 
@@ -748,7 +749,7 @@ async def ws_conversation(
                         "seq": s_seq,
                         "type": "status",
                         "state": "agent_starting",
-                        "message": f"正在按需拉起 {cfg['display_name']} ACP 子进程并完成 JSON-RPC 握手...",
+                        "message": f"正在按需拉起 {cfg['display_name']} 智能体配置...",
                     }
                 )
 
@@ -763,14 +764,14 @@ async def ws_conversation(
                         "seq": r_seq,
                         "type": "status",
                         "state": "ready",
-                        "message": f"ACP 进程已就绪（PID {client.pid}，模式 {bridge_settings.acp_mode}）",
+                        "message": f"Agno 智能体已就绪",
                     }
                 )
 
             # Ensure ACP session on this subprocess with Option C KB MCP + configured Profile MCPs
             acp_session_id = await client.new_session(
                 cwd=str(storage.profile_dir(profile_name)),
-                mcp_servers=_build_session_mcp_servers(profile_name),
+                mcp_servers=[],
             )
             active_acp_session["client"] = client
             active_acp_session["session_id"] = acp_session_id
@@ -957,7 +958,7 @@ async def ws_conversation(
                         "seq": end_seq,
                         "type": "status",
                         "state": "interrupted",
-                        "message": "已中断当前回合（真实 ACP session/cancel）",
+                        "message": "已中断当前回合（已停止生成）",
                     }
                 )
             else:
@@ -985,7 +986,7 @@ async def ws_conversation(
                         "seq": c_seq,
                         "type": "status",
                         "state": "interrupted",
-                        "message": "已中断当前回合（真实 ACP session/cancel）",
+                        "message": "已中断当前回合（已停止生成）",
                     }
                 )
             except Exception:
@@ -1562,7 +1563,7 @@ async def restart_profile(
         operator=caller.user_id,
         profile=hydrated["name"],
         endpoint=f"POST /api/v1/profiles/{hydrated['name']}/restart",
-        summary=f"手动重启 Profile [{hydrated['name']}] ACP 子进程生效（新 PID {hydrated['runtime']['pid']}）",
+        summary=f"手动重启 Profile [{hydrated['name']}] 配置已重新加载",
         snapshot_id=storage.list_snapshots(1)[0]["id"] if storage.list_snapshots(1) else "-",
     )
     return {"profile": hydrated}
@@ -2184,7 +2185,9 @@ async def list_runtime_processes(_caller: CallerContext = Depends(verify_bridge_
     return {
         "max_processes": bridge_settings.max_processes,
         "idle_timeout_min": bridge_settings.idle_timeout_min,
-        "hermes_version": f"{bridge_settings.hermes_version} ({bridge_settings.acp_mode})",
+        "engine": "agno",
+        "shared_rss_mb": int(Path("/proc/self/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 1048576 if Path("/proc/self/statm").exists() else None,
+        "hermes_version": "Agno 3.3.3",
         "openviking": ov_health,
         "items": items,
     }
@@ -2400,6 +2403,9 @@ class BridgeCreateSwarmBody(BaseModel):
     parent_swarm_ids: List[str] = []
     timeout_sec: Optional[int] = None
     idempotency_key: Optional[str] = None
+    planning_mode: Optional[str] = None
+    planner: Optional[str] = None
+    candidate_profiles: List[str] = []
     board_prefix: str = "msn"
     template_id: Optional[str] = None
     variables: Optional[Dict[str, Any]] = None
@@ -2425,6 +2431,9 @@ class BridgeSwarmTemplateBody(BaseModel):
     default_background: str = ""
     default_scope: Dict[str, Any] = {}
     default_criteria: List[Dict[str, str]] = []
+    default_planning_mode: Optional[str] = None
+    default_planner: Optional[str] = None
+    default_candidate_profiles: List[str] = []
     default_workers: List[Dict[str, str]] = []
     default_verifier: str = "biz-consult"
     default_synthesizer: str = "incident-triage"
@@ -2534,6 +2543,7 @@ async def create_swarm(
             scope=body.scope,
             criteria=body.criteria,
             workers=body.workers,
+            planning_mode=body.planning_mode, planner=body.planner, candidate_profiles=body.candidate_profiles,
             verifier=body.verifier,
             synthesizer=body.synthesizer,
             parent_swarm_ids=body.parent_swarm_ids,
@@ -2564,6 +2574,7 @@ async def create_swarm(
             scope=body.scope,
             criteria=body.criteria,
             workers=workers,
+            planning_mode=body.planning_mode, planner=body.planner, candidate_profiles=body.candidate_profiles,
             verifier=body.verifier or "biz-consult",
             synthesizer=body.synthesizer or "incident-triage",
             parent_swarm_ids=body.parent_swarm_ids,
@@ -2594,6 +2605,7 @@ async def execute_swarm_sync(
         criteria=body.criteria,
         workers=body.workers,
         verifier=body.verifier,
+        planning_mode=body.planning_mode, planner=body.planner, candidate_profiles=body.candidate_profiles,
         synthesizer=body.synthesizer,
         parent_swarm_ids=body.parent_swarm_ids,
         timeout_sec=body.timeout_sec,

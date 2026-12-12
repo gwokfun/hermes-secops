@@ -295,7 +295,7 @@ onUnmounted(() => {
           单次任务中心
         </h1>
         <p class="text-[12px] text-slate-500 dark:text-slate-400 mt-0.5">
-          单智能体 Bridge ACP 单次任务执行 · 支持目标 / 边界 / 验收条件、预设变量模板与同步 API（默认并发 3 · 超时 600s）
+          单智能体 Agno 单次任务执行 · 支持目标 / 边界 / 验收条件、预设变量模板与同步 API（默认并发 3 · 超时 600s）
         </p>
       </div>
 
@@ -642,7 +642,7 @@ onUnmounted(() => {
               class="p-4 rounded-lg border border-slate-200 dark:border-[#2a2f3c] flex items-center gap-2.5 text-[12.5px] text-slate-600 dark:text-slate-300"
             >
               <Loader2 class="w-4 h-4 animate-spin text-[#1476ff]" />
-              <span>智能体正在 Bridge ACP 运行时中执行该任务，结果将自动刷新...</span>
+              <span>智能体正在 Agno 运行时中执行该任务，结果将自动刷新...</span>
             </div>
           </div>
         </template>

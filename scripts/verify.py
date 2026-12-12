@@ -92,7 +92,7 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "backend/main.py",
             "backend/mock_bridge.py",
             "bridge/main.py",
-            "bridge/process_pool.py",
+            "bridge/process_pool.py", "bridge/agno_runtime.py", "bridge/agno_workflow.py", "bridge/requirements.txt",
             "bridge/storage.py",
             "bridge/config.py",
             "bridge/hermes_dashboard_client.py",
@@ -352,12 +352,12 @@ def cmd_doctor() -> int:
             failures.append(f"port check failed: {name} ({code})")
     checks["ports"] = ports_status
 
-    # 2. Check real trimmed hermes binary outside /app/applet
-    hermes_bin = Path("/tmp/hermes-venv/bin/hermes")
-    hermes_ok = hermes_bin.exists() and os.access(hermes_bin, os.X_OK)
-    checks["hermes_venv"] = {"ok": hermes_ok, "path": str(hermes_bin)}
+    from importlib.metadata import version
+    hermes_bin = "agno"
+    hermes_ok = version("agno") == "3.3.3"
+    checks["agno_sdk"] = {"ok": hermes_ok, "version": version("agno")}
     if not hermes_ok:
-        failures.append("missing executable /tmp/hermes-venv/bin/hermes (run bash scripts/fetch_slim_hermes.sh)")
+        failures.append("Agno SDK version mismatch")
 
     # 3. Check .pydeps has 0 symlinks
     pydeps_dir = ROOT / ".pydeps"
@@ -399,13 +399,13 @@ def cmd_doctor() -> int:
     if not ov_ok:
         failures.append(f"invalid openviking runtime status in /api/v1/runtime/processes: {ov_health}")
 
-    # 5. Check live service runtime versions (Python 3.14.*, Hermes 0.23.1, OpenViking 0.5.6.2)
+    # 5. Check live service runtime versions (Python 3.14.*, Agno 3.3.3, OpenViking 0.5.6.2)
     be_health = ports_status.get("platform_backend_18080", {}).get("detail")
     br_health = ports_status.get("agent_bridge_19000", {}).get("detail")
     be_py = be_health.get("python_version", "") if isinstance(be_health, dict) else ""
     br_py = br_health.get("python_version", "") if isinstance(br_health, dict) else ""
-    be_hermes = be_health.get("hermes_locked_version", "") if isinstance(be_health, dict) else ""
-    br_hermes = br_health.get("hermes_version", "") if isinstance(br_health, dict) else ""
+    be_agno = be_health.get("agno_locked_version", "") if isinstance(be_health, dict) else ""
+    br_agno = br_health.get("agno_version", "") if isinstance(br_health, dict) else ""
     be_ov = be_health.get("openviking_locked_version", "") if isinstance(be_health, dict) else ""
     br_ov = br_health.get("openviking_locked_version", "") if isinstance(br_health, dict) else ""
 
@@ -413,8 +413,8 @@ def cmd_doctor() -> int:
     versions_ok = (
         be_py.startswith("3.14.")
         and br_py.startswith("3.14.")
-        and be_hermes == "0.23.1"
-        and br_hermes == "0.23.1"
+        and be_agno == "3.3.3"
+        and br_agno == "3.3.3"
         and be_ov == "0.5.6.2"
         and br_ov == "0.5.6.2"
     )
@@ -423,12 +423,12 @@ def cmd_doctor() -> int:
         "venv_python_present": venv_py.exists() and os.access(venv_py, os.X_OK),
         "backend_python": be_py,
         "bridge_python": br_py,
-        "hermes_locked": {"backend": be_hermes, "bridge": br_hermes},
+        "agno_locked": {"backend": be_agno, "bridge": br_agno},
         "openviking_locked": {"backend": be_ov, "bridge": br_ov},
     }
     if not versions_ok:
         failures.append(
-            f"runtime version mismatch (expected Python 3.14.*, Hermes 0.23.1, OpenViking 0.5.6.2; got backend={be_py}/{be_hermes}/{be_ov}, bridge={br_py}/{br_hermes}/{br_ov})"
+            f"runtime version mismatch (expected Python 3.14.*, Agno 3.3.3, OpenViking 0.5.6.2; got backend={be_py}/{be_agno}/{be_ov}, bridge={br_py}/{br_agno}/{br_ov})"
         )
 
     # 6. Check on-disk Distribution profiles_catalog (6 packages, 0 symlinks) & live /api/v1/profiles/native probe
@@ -543,13 +543,13 @@ def cmd_doctor() -> int:
     print(f"[L3 doctor] {'PASS' if ok_all else 'FAIL'} | evidence: {out_path.relative_to(ROOT)}")
     for k, v in ports_status.items():
         print(f"  - {k}: {'OK' if v['ok'] else 'FAIL'} (HTTP {v['status']})")
-    print(f"  - runtime_versions: {'OK' if versions_ok else 'FAIL'} (backend={be_py}, bridge={br_py}, hermes={br_hermes}, openviking={br_ov})")
-    print(f"  - hermes_venv: {'OK' if hermes_ok else 'FAIL'} ({hermes_bin})")
+    print(f"  - runtime_versions: {'OK' if versions_ok else 'FAIL'} (backend={be_py}, bridge={br_py}, agno={br_agno}, openviking={br_ov})")
+    print(f"  - agno_sdk: {'OK' if hermes_ok else 'FAIL'} ({hermes_bin})")
     print(f"  - pydeps_symlinks: {symlinks}")
     print(f"  - profiles_catalog: {'OK' if catalog_ok else 'FAIL'} (live={live_catalog_count}/6, symlinks={catalog_symlinks})")
     print(f"  - mcp_gateway: {'OK' if gw_ok else 'FAIL'} (status={gw_status}, total={gw_total}, cross={gw_cross})")
     print(f"  - openviking: {ov_health.get('mode', '?')}/{ov_health.get('status', '?')}")
-    print(f"  - running_acp: {len(running_procs)} {running_procs}")
+    print(f"  - loaded_agents: {len(running_procs)} {running_procs}")
     if failures:
         for f in failures:
             print(f"  [!] {f}")
@@ -792,6 +792,7 @@ def cmd_cleanup() -> int:
                         if sdir.exists():
                             shutil.rmtree(sdir, ignore_errors=True)
                     placeholders = ",".join("?" for _ in swarm_ids)
+                    cur.executemany("DELETE FROM kv_state WHERE key=?", [("agno_board:"+sid,) for sid in swarm_ids])
                     cur.execute(f"DELETE FROM swarm_index WHERE id IN ({placeholders})", swarm_ids)
                     removed["swarms"] = max(removed["swarms"], len(swarm_ids))
 

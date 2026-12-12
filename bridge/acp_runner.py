@@ -1,16 +1,4 @@
-"""
-ACP SDK Runs Engine (Layer 2 + Layer 3) for Hermes SecOps Agent-Bridge.
-
-Provides a clean, production-grade single-shot execution abstraction (`/api/v1/runs`)
-built directly on the official `agent-client-protocol` Python SDK (`bridge.acp_client`):
-- `AcpSession`: async context manager owning `session/new` -> `set_mode` -> `Queue`-backed
-  `stream()` / `ask()` -> guaranteed `unregister` + best-effort `session/close`.
-- `AcpRunsService`: per-profile `asyncio.Semaphore` concurrency queuing, idempotency,
-  OpenViking memory prefetch, JSON Schema structured output validation, timeout/cancel
-  propagation (`session/cancel`), and real-time SSE event streaming (`stream=true` and
-  `GET /api/v1/runs/{run_id}/events`).
-"""
-
+"""Run lifecycle and SSE event adapter for Agno."""
 from __future__ import annotations
 
 import asyncio
@@ -25,7 +13,7 @@ from datetime import datetime
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
 from backend.errors import ErrorCode, PlatformApiError, raise_api_error
-from bridge.acp_client import AcpSubprocessClient
+from bridge.agno_runtime import AgnoClient
 from bridge.config import bridge_settings
 from bridge.openviking_client import openviking_client
 from bridge.process_pool import process_pool
@@ -137,7 +125,7 @@ class AcpSession:
 
     def __init__(
         self,
-        client: AcpSubprocessClient,
+        client: AgnoClient,
         session_id: str,
         queue: asyncio.Queue[Optional[Tuple[str, Dict[str, Any]]]],
     ) -> None:
@@ -149,7 +137,7 @@ class AcpSession:
     @asynccontextmanager
     async def open(
         cls,
-        client: AcpSubprocessClient,
+        client: AgnoClient,
         *,
         cwd: str,
         mcp_servers: Optional[List[Dict[str, Any]]] = None,
@@ -302,7 +290,7 @@ def task_record_to_run(task: Dict[str, Any]) -> Dict[str, Any]:
         "created_at": task["created_at"],
         "finished_at": task.get("finished_at"),
         "deduplicated": bool(task.get("deduplicated", False)),
-        "runtime_protocol": "acp-sdk",
+        "runtime_protocol": "agno",
     }
 
 
@@ -682,12 +670,7 @@ class AcpRunsService:
                 acquired_activity = True
 
                 output_schema = task.get("output_schema") or {}
-                mem_ctx = await openviking_client.prefetch_memories(agent_name, task["input"])
-                prompt_text = (
-                    f'<long_term_memories profile="{agent_name}">\n{mem_ctx}\n</long_term_memories>\n\n{task["input"]}'
-                    if mem_ctx
-                    else task["input"]
-                )
+                prompt_text = task["input"]
                 if output_schema:
                     schema_json = json.dumps(output_schema, ensure_ascii=False)
                     prompt_text = (
@@ -710,14 +693,14 @@ class AcpRunsService:
                             "agent": agent_name,
                             "session_id": sid,
                             "status": "running",
-                            "runtime_protocol": "acp-sdk",
+                            "runtime_protocol": "agno",
                         },
                     )
 
                 async with AcpSession.open(
                     client,
                     cwd=str(storage.profile_dir(agent_name)),
-                    mcp_servers=self._mcp_builder(agent_name),
+                    mcp_servers=[],
                     mode_id="dont_ask",
                     on_opened=_on_opened,
                 ) as session:

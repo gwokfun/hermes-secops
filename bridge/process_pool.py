@@ -1,15 +1,4 @@
-"""
-Real ACP Subprocess Pool Manager for Hermes Agent Bridge (v1.2).
-
-Responsibilities:
-- Boot `tier == "resident"` profiles (`incident-triage`) on startup.
-- Lazy-start `tier == "on_demand"` profiles on first WS turn or single-shot task.
-- Enforce `MAX_ACP_PROCESSES` with LRU eviction of idle on-demand processes, or raise 503 POOL_EXHAUSTED.
-- Mirror shared skills to `HERMES_HOME/skills/` before launch.
-- Mark running profiles as `pending_recycle` upon config change and drain gracefully when active_sessions == 0 and active_tasks == 0.
-- Provide live PID and `/proc/<pid>/status` VmRSS telemetry.
-"""
-
+"""Compatibility facade for in-process Agno session handles."""
 import asyncio
 import logging
 from dataclasses import dataclass, field
@@ -17,7 +6,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from backend.errors import ErrorCode, raise_api_error
-from bridge.acp_client import AcpSubprocessClient
+from bridge.agno_runtime import AgnoClient
 from bridge.config import bridge_settings
 from bridge.storage import storage
 
@@ -31,7 +20,7 @@ def _now_iso() -> str:
 @dataclass
 class ProfileProcessSlot:
     profile_name: str
-    client: Optional[AcpSubprocessClient] = None
+    client: Optional[AgnoClient] = None
     status: str = "stopped"  # stopped | running | pending_recycle
     active_sessions: int = 0
     active_tasks: int = 0
@@ -110,7 +99,7 @@ class AcpProcessPool:
             tool_name=tool_name,
             args_summary=cmd,
             risk_level=risk,
-            decision="yolo_auto_allow",
+            decision="profile_authorized",
         )
 
     async def startup_residents(self) -> None:
@@ -133,7 +122,7 @@ class AcpProcessPool:
         slot = self._slot(profile_name)
         return not (slot.client and slot.client.is_alive)
 
-    async def ensure_started(self, profile_name: str) -> Tuple[bool, AcpSubprocessClient]:
+    async def ensure_started(self, profile_name: str) -> Tuple[bool, AgnoClient]:
         async with self._lock:
             cfg = storage.get_profile_config(profile_name)
             if not cfg.get("enabled", True):
@@ -149,72 +138,8 @@ class AcpProcessPool:
                 slot.last_active_at = _now_iso()
                 return False, slot.client
 
-            # Enforce process pool cap with LRU eviction of idle on-demand processes
-            running_slots = [
-                s
-                for s in self.slots.values()
-                if s.client and s.client.is_alive
-            ]
-            if len(running_slots) >= bridge_settings.max_processes:
-                evictable = []
-                for s in running_slots:
-                    try:
-                        s_cfg = storage.get_profile_config(s.profile_name)
-                        is_resident = s_cfg.get("tier") == "resident"
-                    except Exception:
-                        is_resident = False
-                    if s.active_sessions == 0 and s.active_tasks == 0 and not is_resident:
-                        evictable.append(s)
-
-                if not evictable:
-                    raise_api_error(
-                        503,
-                        ErrorCode.POOL_EXHAUSTED,
-                        "当前活跃智能体已达 ACP 进程池上限，请稍后再试或使用已在线智能体",
-                        {
-                            "max_processes": bridge_settings.max_processes,
-                            "active_profiles": [s.profile_name for s in running_slots],
-                        },
-                    )
-                evictable.sort(key=lambda s: s.last_active_at)
-                victim = evictable[0]
-                logger.info("Evicting idle on-demand ACP profile [%s]", victim.profile_name)
-                if victim.client:
-                    await victim.client.stop()
-                victim.client = None
-                victim.status = "stopped"
-
-            # Auto mirror sync shared skills into HERMES_HOME/skills/ before spawn
-            storage.mirror_shared_skills_to_profile(profile_name)
-
-            pdir = storage.profile_dir(profile_name)
-            client = AcpSubprocessClient(
-                profile_name=profile_name,
-                hermes_home=pdir,
-                command=bridge_settings.acp_command,
-                on_permission_audit=lambda sid, params: self._on_permission_audit(
-                    profile_name, sid, params
-                ),
-            )
-            try:
-                await client.start(timeout_sec=bridge_settings.cold_start_timeout_sec)
-            except asyncio.TimeoutError:
-                await client.stop()
-                raise_api_error(
-                    504,
-                    ErrorCode.COLD_START_TIMEOUT,
-                    f"拉起 [{profile_name}] ACP 进程超时（>{bridge_settings.cold_start_timeout_sec}s）",
-                    {"profile": profile_name},
-                )
-            except Exception as exc:
-                await client.stop()
-                raise_api_error(
-                    503,
-                    ErrorCode.AGENT_UNAVAILABLE,
-                    f"拉起 [{profile_name}] ACP 进程失败：{exc}",
-                    {"profile": profile_name},
-                )
-
+            client = AgnoClient(profile_name, lambda sid, params: self._on_permission_audit(
+                profile_name, sid, params), slot.session_context)
             slot.client = client
             slot.status = "running"
             slot.pending_config_change = False

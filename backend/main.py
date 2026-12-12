@@ -210,6 +210,9 @@ class CreateSwarmBody(BaseModel):
     parent_swarm_ids: List[str] = []
     timeout_sec: Optional[int] = None
     idempotency_key: Optional[str] = None
+    planning_mode: Optional[str] = None
+    planner: Optional[str] = None
+    candidate_profiles: List[str] = []
     board_prefix: str = "msn"
     template_id: Optional[str] = None
     variables: Optional[Dict[str, Any]] = None
@@ -235,6 +238,9 @@ class SwarmTemplateBody(BaseModel):
     default_background: str = ""
     default_scope: Dict[str, Any] = {}
     default_criteria: List[Dict[str, str]] = []
+    default_planning_mode: Optional[str] = None
+    default_planner: Optional[str] = None
+    default_candidate_profiles: List[str] = []
     default_workers: List[Dict[str, str]] = []
     default_verifier: str = "biz-consult"
     default_synthesizer: str = "incident-triage"
@@ -318,7 +324,7 @@ async def health():
         "bridge_mode": settings.bridge_mode,
         "auth_mode": settings.auth_mode,
         "bridge_base_url": settings.bridge_base_url if settings.bridge_mode == "remote" else "in-memory-mock",
-        "hermes_locked_version": settings.hermes_locked_version,
+        "agno_locked_version": "3.3.3",
         "openviking_locked_version": settings.openviking_locked_version,
     }
 

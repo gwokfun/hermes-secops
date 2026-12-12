@@ -748,6 +748,9 @@ export interface SwarmTemplateItem {
   default_background: string;
   default_scope: SwarmScopeConfig;
   default_criteria: Array<{ id: string; title: string }>;
+  default_planning_mode?: 'fixed' | 'auto';
+  default_planner?: string;
+  default_candidate_profiles?: string[];
   default_workers: Array<{ profile: string; title: string }>;
   default_verifier: string;
   default_synthesizer: string;
@@ -766,6 +769,9 @@ export interface SwarmTemplatePayload {
   default_background: string;
   default_scope: SwarmScopeConfig;
   default_criteria: Array<{ id: string; title: string }>;
+  default_planning_mode?: 'fixed' | 'auto';
+  default_planner?: string;
+  default_candidate_profiles?: string[];
   default_workers: Array<{ profile: string; title: string }>;
   default_verifier: string;
   default_synthesizer: string;
@@ -788,6 +794,9 @@ export interface SwarmPrefillPayload {
 }
 
 export interface SwarmCreatePayload {
+  planning_mode?: 'fixed' | 'auto';
+  planner?: string;
+  candidate_profiles?: string[];
   title?: string;
   goal?: string;
   background?: string;

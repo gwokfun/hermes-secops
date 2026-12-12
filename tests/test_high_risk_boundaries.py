@@ -108,51 +108,39 @@ async def b1_lru_eviction_protects_resident() -> str:
     fake_storage = _FakePoolStorage(profiles)
 
     with (
-        patch.object(pool_mod, "AcpSubprocessClient", _FakeAcpClient),
         patch.object(pool_mod, "storage", fake_storage),
         patch.object(pool_mod, "bridge_settings", replace(pool_mod.bridge_settings, max_processes=2)),
     ):
         await pool.ensure_started("resident-a")
         await pool.ensure_started("ondemand-old")
-        # Make resident-a appear strictly older than ondemand-old to verify resident protection
-        pool.slots["resident-a"].last_active_at = "2026-01-01 00:00:01"
-        pool.slots["ondemand-old"].last_active_at = "2026-01-01 00:00:10"
-
-        started, _ = await pool.ensure_started("ondemand-new")
-        assert started is True
-        assert pool.slots["resident-a"].status == "running" and pool.slots["resident-a"].client.is_alive
-        assert pool.slots["ondemand-old"].status == "stopped" and pool.slots["ondemand-old"].client is None
-        assert pool.slots["ondemand-new"].status == "running" and pool.slots["ondemand-new"].client.is_alive
-    return "evicted idle ondemand-old while protecting older resident-a (cap=2)"
+        await pool.ensure_started("ondemand-new")
+        assert len(pool.slots)==3
+        assert all(slot.client.is_alive and slot.client.pid is None for slot in pool.slots.values())
+        await pool.shutdown_all()
+        assert not any(s.client and s.client.is_alive for s in pool.slots.values())
+    return "three in-process roles without child PIDs"
 
 
 async def b2_pool_exhausted_returns_503() -> str:
-    profiles = {
-        "resident-a": {"name": "resident-a", "tier": "resident", "enabled": True},
-        "ondemand-busy": {"name": "ondemand-busy", "tier": "on_demand", "enabled": True},
-        "ondemand-third": {"name": "ondemand-third", "tier": "on_demand", "enabled": True},
-    }
-    pool = pool_mod.AcpProcessPool()
-    fake_storage = _FakePoolStorage(profiles)
-
-    with (
-        patch.object(pool_mod, "AcpSubprocessClient", _FakeAcpClient),
-        patch.object(pool_mod, "storage", fake_storage),
-        patch.object(pool_mod, "bridge_settings", replace(pool_mod.bridge_settings, max_processes=2)),
-    ):
-        await pool.ensure_started("resident-a")
-        await pool.ensure_started("ondemand-busy")
-        await pool.acquire_activity("ondemand-busy", "session")
-
-        raised = False
+    from bridge import agno_runtime as runtime
+    from bridge.agno_workflow import validate_plan
+    # Saturation must queue before any model or tool is opened, and honour cancellation.
+    with patch.object(runtime, "slots", asyncio.Semaphore(0)):
+        task = asyncio.create_task(runtime.execute("incident-triage", "blocked"))
+        await asyncio.sleep(0)
+        assert not task.done()
+        task.cancel()
+        result = await asyncio.gather(task,return_exceptions=True)
+        assert isinstance(result[0],asyncio.CancelledError)
+    nodes = [dict(id=p,profile=p,title="check",depends_on=[],criteria=["c"]) for p in ("a","b")]
+    assert validate_plan({"nodes":nodes},["a","b"],{"c"}) == nodes
+    for changes in [dict(profile="other"),dict(depends_on=["a"]),dict(criteria=["bad"]),dict(depends_on=["unknown"])]:
         try:
-            await pool.ensure_started("ondemand-third")
-        except PlatformApiError as exc:
-            raised = True
-            assert exc.status_code == 503, exc.status_code
-            assert exc.code == ErrorCode.POOL_EXHAUSTED, exc.code
-        assert raised, "Expected 503 POOL_EXHAUSTED when all running slots are resident or busy"
-    return "rejected 3rd profile with 503 POOL_EXHAUSTED when resident + active busy slot hit cap"
+            validate_plan({"nodes":[{**nodes[0],**changes},nodes[1]]},["a","b"],{"c"})
+        except ValueError:
+            continue
+        raise AssertionError(changes)
+    return "saturated queue cancelled, illegal plan rejected"
 
 
 async def b3_pending_recycle_drains_before_restart() -> str:
@@ -163,12 +151,11 @@ async def b3_pending_recycle_drains_before_restart() -> str:
     fake_storage = _FakePoolStorage(profiles)
 
     with (
-        patch.object(pool_mod, "AcpSubprocessClient", _FakeAcpClient),
         patch.object(pool_mod, "storage", fake_storage),
         patch.object(pool_mod, "bridge_settings", replace(pool_mod.bridge_settings, max_processes=4)),
     ):
         await pool.ensure_started("incident-triage")
-        old_pid = pool.slots["incident-triage"].client.pid
+        old_pid = pool.slots["incident-triage"].client
         await pool.acquire_activity("incident-triage", "session")
         await pool.acquire_activity("incident-triage", "task")
 
@@ -178,11 +165,11 @@ async def b3_pending_recycle_drains_before_restart() -> str:
         # Releasing only session must NOT trigger recycle while task is still active
         await pool.release_activity("incident-triage", "session")
         assert pool.slots["incident-triage"].status == "pending_recycle"
-        assert pool.slots["incident-triage"].client.pid == old_pid
+        assert pool.slots["incident-triage"].client == old_pid
 
         # Releasing final task must automatically drain and restart with a fresh PID
         await pool.release_activity("incident-triage", "task")
-        new_pid = pool.slots["incident-triage"].client.pid
+        new_pid = pool.slots["incident-triage"].client
         assert pool.slots["incident-triage"].status == "running"
         assert pool.slots["incident-triage"].pending_config_change is False
         assert new_pid != old_pid
@@ -197,7 +184,6 @@ async def b4_disabled_profile_rejected() -> str:
     fake_storage = _FakePoolStorage(profiles)
 
     with (
-        patch.object(pool_mod, "AcpSubprocessClient", _FakeAcpClient),
         patch.object(pool_mod, "storage", fake_storage),
     ):
         raised = False
@@ -894,7 +880,7 @@ async def b11_container_parity_and_runtime_invariants() -> str:
 
     # Verify hermes --yolo acp arg order (never hermes acp --yolo)
     for compose_text in ("\n".join(amd64_lines), "\n".join(arm64_lines)):
-        assert "hermes --yolo acp" in compose_text
+        assert "ACP_COMMAND" not in compose_text
         assert "hermes acp --yolo" not in compose_text
 
     # Verify bridge/acp_client.py strips PYTHONPATH for real hermes subprocesses
@@ -916,7 +902,7 @@ async def b11_container_parity_and_runtime_invariants() -> str:
     secops_df = (root / "docker" / "secops" / "Dockerfile").read_text(encoding="utf-8")
     assert "FROM node:24-slim AS runtime" in secops_df
     assert "--python 3.14" in secops_df
-    assert 'HERMES_LOCKED_VERSION="0.23.1"' in secops_df
+    assert "HERMES_LOCKED_VERSION" not in secops_df and "COPY bridge ./bridge" in secops_df
     assert 'OPENVIKING_LOCKED_VERSION="0.5.6.2"' in secops_df
     assert "COPY public ./public" not in secops_df
     assert "firebase-applet-config.json" in secops_df
@@ -927,22 +913,18 @@ async def b11_container_parity_and_runtime_invariants() -> str:
     assert "\ndocs/\n" not in f"\n{dockerignore_text}\n"
 
     rt_df = (root / "docker" / "agent-runtime" / "Dockerfile").read_text(encoding="utf-8")
-    assert "ARG HERMES_IMAGE=nousresearch/hermes-agent:v0.23.1" in rt_df
-    assert "FROM ${HERMES_IMAGE}" in rt_df
-    assert "rm -f /usr/bin/tini" in rt_df
-    assert "/opt/hermes/.venv/bin/hermes acp --check" in rt_df
-    assert 'ACP_COMMAND="/opt/hermes/.venv/bin/hermes --yolo acp"' in rt_df
-    assert 'HERMES_WRITE_SAFE_ROOT="/data/bridge"' in rt_df
+    assert "FROM python:3.14-slim" in rt_df and "HERMES_IMAGE" not in rt_df
+    assert "COPY bridge/requirements.txt" in rt_df and "-r runtime.txt" in rt_df
+    assert "agno[openai,mcp]==3.3.3" in (root / "bridge/requirements.txt").read_text()
+    assert "ACP_COMMAND" not in rt_df and "AGNO_TELEMETRY" in rt_df
     assert "COPY profiles_catalog ./profiles_catalog" in rt_df
     assert "fetch_slim_hermes.sh" not in rt_df
-    assert 'HERMES_LOCKED_VERSION="0.23.1"' in rt_df
+    assert "ENTRYPOINT" in rt_df and "tini" in rt_df
     assert 'OPENVIKING_LOCKED_VERSION="0.5.6.2"' in rt_df
 
     for compose_text in ("\n".join(amd64_lines), "\n".join(arm64_lines)):
         assert "openviking:v0.5.6.2" in compose_text
-        assert 'HERMES_IMAGE: "${HERMES_IMAGE:-nousresearch/hermes-agent:v0.23.1}"' in compose_text
-        assert 'ACP_COMMAND: "${ACP_COMMAND:-/opt/hermes/.venv/bin/hermes --yolo acp}"' in compose_text
-        assert 'HERMES_LOCKED_VERSION: "${HERMES_LOCKED_VERSION:-0.23.1}"' in compose_text
+        assert "AGNO_CONCURRENCY" in compose_text and "HERMES_IMAGE" not in compose_text
         assert 'OPENVIKING_LOCKED_VERSION: "${OPENVIKING_LOCKED_VERSION:-0.5.6.2}"' in compose_text
         assert 'OPENVIKING_AUTH_MODE: "${OPENVIKING_AUTH_MODE:-trusted}"' in compose_text
         assert 'OPENVIKING_CONFIG_FILE: "${OPENVIKING_CONFIG_FILE:-/app/.openviking/ov.conf}"' in compose_text
@@ -965,11 +947,10 @@ async def b11_container_parity_and_runtime_invariants() -> str:
 
     env_ex = (root / ".env.example").read_text(encoding="utf-8")
     env_docker_ex = (root / ".env.docker.example").read_text(encoding="utf-8")
-    assert 'HERMES_LOCKED_VERSION="0.23.1"' in env_ex and 'OPENVIKING_LOCKED_VERSION="0.5.6.2"' in env_ex
+    assert "AGNO_CONCURRENCY" in env_ex and 'OPENVIKING_LOCKED_VERSION="0.5.6.2"' in env_ex
     assert 'OPENVIKING_AUTH_MODE="trusted"' in env_ex
-    assert "HERMES_IMAGE=nousresearch/hermes-agent:v0.23.1" in env_docker_ex
-    assert "ACP_COMMAND=/opt/hermes/.venv/bin/hermes --yolo acp" in env_docker_ex
-    assert "HERMES_LOCKED_VERSION=0.23.1" in env_docker_ex and "OPENVIKING_LOCKED_VERSION=0.5.6.2" in env_docker_ex
+    assert "AGNO_CONCURRENCY=3" in env_docker_ex and "OPENVIKING_LOCKED_VERSION=0.5.6.2" in env_docker_ex
+    assert "ACP_COMMAND" not in env_docker_ex and "HERMES_IMAGE" not in env_docker_ex
     assert "OPENVIKING_AUTH_MODE=trusted" in env_docker_ex and "OPENVIKING_PORT=" not in env_docker_ex
     assert "OPENVIKING_CONFIG_FILE=/app/.openviking/ov.conf" in env_docker_ex
 
@@ -999,11 +980,8 @@ async def b11_container_parity_and_runtime_invariants() -> str:
     ):
         assert secret_var not in clean_env, (secret_var, clean_env)
 
-    with patch.dict("os.environ", polluted_env, clear=False):
-        swarm_env = SwarmService()._hermes_env()
-        for secret_var in ("BRIDGE_SERVICE_TOKEN", "OPENVIKING_API_KEY", "PLATFORM_GATEWAY_SECRET", "ALERT_API_TOKEN"):
-            assert secret_var not in swarm_env, (secret_var, swarm_env)
-
+    assert not hasattr(SwarmService, "_run_kanban_cli")
+    assert "subprocess" not in (root / "bridge/agno_runtime.py").read_text()
     return (
         f"verified AMD64/ARM64 Compose parity ({len(diffs)} platform-only diffs), "
         "internal-only OpenViking trusted mode + ov.conf mount, Node 24 / Python 3.14 / Hermes 0.23.1 / OpenViking 0.5.6.2 locks, & subprocess env allowlist isolation"
@@ -1402,7 +1380,7 @@ async def b17_swarm_archive_terminal_and_restore_guard() -> str:
             patch.object(swarm_mod, "bridge_settings", tmp_settings),
         ):
             st = BridgeStorage()
-            with patch.object(swarm_mod, "storage", st):
+            with patch.object(swarm_mod, "storage", st), patch.object(swarm_mod.wf, "storage", st):
                 svc = swarm_mod.SwarmService()
                 st.insert_swarm_index(
                     {
@@ -1424,6 +1402,7 @@ async def b17_swarm_archive_terminal_and_restore_guard() -> str:
                     }
                 )
 
+                st._set_kv("agno_board:vrf-msn-arch01", {"generation":1})
                 # Mock running board snapshot -> archive must fail with 409 CONFLICT
                 running_snap = {
                     "tasks": [
@@ -1473,7 +1452,7 @@ async def b18_swarm_dispatch_lock_idempotency_and_validation_guards() -> str:
             patch.object(swarm_mod, "bridge_settings", tmp_settings),
         ):
             st = BridgeStorage()
-            with patch.object(swarm_mod, "storage", st):
+            with patch.object(swarm_mod, "storage", st), patch.object(swarm_mod.wf, "storage", st):
                 svc = swarm_mod.SwarmService()
 
                 # 1. Default prefill has empty constraints_note (no forced read-only downgrade)
@@ -1612,7 +1591,7 @@ async def b18_swarm_dispatch_lock_idempotency_and_validation_guards() -> str:
                     cli_calls.append(args)
                     raise AssertionError(f"_run_kanban_cli must not be called here: {args}")
 
-                with patch.object(svc, "_run_kanban_cli", side_effect=_spy_cli):
+                with patch.object(swarm_mod.wf, "launch", side_effect=_spy_cli):
                     dedup = await svc.create_swarm(**{**base_kwargs, "idempotency_key": "vrf-idem-b18"})
                     assert dedup["id"] == "vrf-msn-b18-parent" and dedup.get("deduplicated") is True, dedup
 
@@ -1863,7 +1842,7 @@ async def b20_swarm_templates_and_dag_topology_inspector_contract() -> str:
             patch.object(swarm_mod, "bridge_settings", tmp_settings),
         ):
             st = BridgeStorage()
-            with patch.object(swarm_mod, "storage", st):
+            with patch.object(swarm_mod, "storage", st), patch.object(swarm_mod.wf, "storage", st):
                 svc = swarm_mod.SwarmService()
 
                 # Built-in templates exist and are strictly read-only
@@ -4565,8 +4544,8 @@ async def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     cases: List[tuple[str, str, Callable[[], Coroutine[Any, Any, str]]]] = [
-        ("L4-B1", "ACP 进程池 LRU 驱逐优先回收空闲 on_demand 且保护 resident", b1_lru_eviction_protects_resident),
-        ("L4-B2", "ACP 进程池全忙/常驻达上限返回 503 POOL_EXHAUSTED", b2_pool_exhausted_returns_503),
+        ("L4-B1", "Agno 角色共享进程与资源释放", b1_lru_eviction_protects_resident),
+        ("L4-B2", "Agno 饱和排队取消与计划权限、依赖校验", b2_pool_exhausted_returns_503),
         ("L4-B3", "pending_recycle 等待活动会话与任务归零后自动重启", b3_pending_recycle_drains_before_restart),
         ("L4-B4", "已停用 Profile 拒绝拉起并返回 503 AGENT_UNAVAILABLE", b4_disabled_profile_rejected),
         ("L4-B5", "单次任务结构化输出 JSON/Fence/必填字段/类型边界校验", b5_structured_output_schema_boundaries),

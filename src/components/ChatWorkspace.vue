@@ -663,10 +663,10 @@ onUnmounted(() => {
           >
             {{
               activeAgent.runtime_status === 'running'
-                ? 'ACP 运行中'
+                ? 'Agno 就绪'
                 : activeAgent.runtime_status === 'pending_recycle'
                   ? '配置待排空生效'
-                  : 'ACP 未启动（按需拉起）'
+                  : '首次使用时加载角色'
             }}
           </span>
         </div>

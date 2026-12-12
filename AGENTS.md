@@ -14,7 +14,7 @@
 
 ## 1. 架构边界与端口约定
 
-- **单轨 Agent 架构**：严格遵循 **1 Agent = 1 Hermes Profile**，不引入“轻量智能体”双轨模式，不恢复 Hermes 原生 `MEMORY.md` 接口（长期记忆统一归口 OpenViking）。
+- **单轨运行时**。主平台每个 Agent 对应一个 Profile，Agno 进程内执行，DBOS 统一派发协作节点。长期记忆统一归口 OpenViking。独立跨网节点继续沿用原协议。
 - **实时通道**：WebSocket 保持 **1:1 透传**，通过单调递增 `seq` 与 `after_seq` 游标保证断线重连无损补帧。
 - **固定端口布局**：
   - `3000`：`server.ts`（Express 代理 + Vue SPA 宿主，对外入口）
@@ -23,19 +23,15 @@
   - `1933`：`openviking`（独立 OpenViking 服务容器；容器部署时仅内网 `expose`，启用 `trusted` 模式按 Profile 透传身份头，不对宿主机暴露）
   - `18999`：`bridge/fake_openai_server.py`（仅开发/测试用的零成本本地 Mock OpenAI LLM）
 - **三容器拓扑与双平台一致性**：
-  - 容器命名固定为 **`secops`**（平台前后端）、**`agent-runtime`**（桥接层 + 官方 `hermes-agent:v0.23.1` 完整运行时）、**`openviking`**（OpenViking 独立容器）。
+  - 容器命名固定为 **`secops`**（平台前后端）、**`agent-runtime`**（桥接层 + Agno 3.3.3 + DBOS）、**`openviking`**（OpenViking 独立容器）。
   - `docker-compose.arm64.yml`（ARM64 开发环境）与 `docker-compose.amd64.yml`（AMD64 环境）**必须严格保持同步，仅允许 `platform` 与 `build.platforms` 存在差异**；修改任一文件后必须用 `diff -u` 确认无额外漂移。
 
 ---
 
 ## 2. 运行时与依赖红线（不可违背）
 
-1. **禁止将 `hermes-agent` 放入工作区（本地 dev 精简，容器 prod/beta 采用官方镜像）**：
-   - 本地无容器开发（如 AI Studio 预览环境）始终安装在 `/tmp/hermes-slim` 与 `/tmp/hermes-venv`（通过 `scripts/fetch_slim_hermes.sh`）；
-   - 容器构建（`docker/agent-runtime/Dockerfile`）直接基于官方镜像 `${HERMES_IMAGE}`（默认 `nousresearch/hermes-agent:v0.23.1`），卸载官方 `s6` tini-shim 并恢复真实 Debian `tini`，Bridge 独立安装于 `/opt/bridge-venv`。
-2. **Hermes CLI 参数与环境隔离**：
-   - 启动参数顺序固定为 **`hermes --yolo acp`**（禁止写成 `hermes acp --yolo`）；容器内须直接调用密封 venv 二进制 **`/opt/hermes/.venv/bin/hermes --yolo acp`**，绕过 `/opt/hermes/bin/hermes` 降权垫片。
-   - 从桥接层（`.venv` / `/opt/bridge-venv`）拉起 `hermes` 子进程（`/tmp/hermes-venv` / `/opt/hermes/.venv`）时，必须剥离外层 `PYTHONPATH` 与服务凭据，并显式注入 `HERMES_HOME=<profile_dir>` 与 `HERMES_YOLO_MODE=1`。
+1. **主平台运行时**。使用 Python 3.14 与 `bridge/requirements.txt` 锁定的 Agno。避免依赖外置 Hermes 可执行文件和每角色子进程。保留旧看板只读访问。
+2. **上下文隔离**。每轮建立独立 Agent。按 Profile 校验技能、工具、知识和模型凭据的作用域，默认不允许技能脚本执行。DBOS 节点重放必须保护外部副作用。
 3. **`.pydeps` 零软链接**：
    - 本地 `.pydeps/` 目录必须保持 `0` 软链接，且不进入 Docker 构建上下文（已在 `.dockerignore` 排除）。
 4. **SQLite 与默认基线数据保护**：
@@ -65,7 +61,7 @@
 ## 4. 代码与文档规范
 
 - **前端**：Vue 3.5 + TypeScript + TinyRobot + Tailwind CSS（全局 `@import "tailwindcss";`，避免散落内联样式与冗余独立 CSS 文件）；禁止在 UI 中暴露内部调试日志或无关遥测状态。
-- **后端 / Bridge**：Python 3.14 + FastAPI + Pydantic v2；前端运行时锁定 Node.js `24.*`（`.nvmrc` / `package.json#engines`）；`hermes-agent` 锁定 `0.23.1`，`openviking` 锁定 `0.5.6.2`；错误统一使用 `backend.errors.ErrorCode` 与 `raise_api_error`，保证前端收到一致的错误码（如 `BAD_REQUEST`、`FORBIDDEN`、`UNAUTHORIZED`、`SCHEMA_PARSE_FAILED`、`EXECUTION_TIMEOUT`、`POOL_EXHAUSTED`）。
+- **后端 / Bridge**：Python 3.14 + FastAPI + Pydantic v2；前端运行时锁定 Node.js `24.*`（`.nvmrc` / `package.json#engines`）；`agno` 锁定 `3.3.3`，`openviking` 锁定 `0.5.6.2`；错误统一使用 `backend.errors.ErrorCode` 与 `raise_api_error`，保证前端收到一致的错误码（如 `BAD_REQUEST`、`FORBIDDEN`、`UNAUTHORIZED`、`SCHEMA_PARSE_FAILED`、`EXECUTION_TIMEOUT`、`POOL_EXHAUSTED`）。
 - **变更同步**：修改核心源码路径、端口、容器配置或错误码时，须同步更新 `.verification/features.md`、`scripts/verify.py`（`DOMAIN_RULES`）及 `docs/container-deployment.md`。
 
 ---

@@ -68,6 +68,8 @@ const workers = ref<Array<{ profile: string; title: string }>>([
   { profile: 'incident-triage', title: '身份与告警时间线核查' },
   { profile: 'sec-product-ops', title: '终端与安全策略核查' },
 ]);
+const automatic = ref(true);
+const planner = ref('incident-triage');
 const verifier = ref('biz-consult');
 const synthesizer = ref('incident-triage');
 const timeoutSec = ref(1800);
@@ -138,6 +140,8 @@ function applyTemplateConfig(
   tpl: SwarmTemplateItem,
   options?: { preserveContext?: boolean }
 ) {
+  automatic.value = tpl.default_planning_mode === 'auto';
+  planner.value = tpl.default_planner || 'incident-triage';
   selectedTemplateId.value = tpl.id;
   missionType.value = tpl.mission_type || 'incident_triage';
   categoryLabel.value = tpl.category || tpl.label || '事件研判';
@@ -238,6 +242,8 @@ function handleTemplateVarInput() {
 
 function applyPrefill(data: SwarmPrefillPayload) {
   const tpl = data.template;
+  automatic.value = !props.launch?.templateId || tpl?.default_planning_mode === 'auto';
+  planner.value = tpl?.default_planner || 'incident-triage';
   selectedTemplateId.value = tpl?.id || props.launch?.templateId || 'tpl-incident-triage';
   missionType.value = tpl?.mission_type || 'incident_triage';
   categoryLabel.value = tpl?.category || tpl?.label || '事件研判';
@@ -425,6 +431,9 @@ async function handleSaveAsTemplate() {
         constraints_note: constraintsNote.value.trim(),
       },
       default_criteria: cleanedCriteria,
+      default_planning_mode: automatic.value ? 'auto' as const : 'fixed' as const,
+      default_planner: planner.value,
+      default_candidate_profiles: cleanedWorkers.map(w => w.profile),
       default_workers: cleanedWorkers,
       default_verifier: verifier.value,
       default_synthesizer: synthesizer.value,
@@ -530,6 +539,10 @@ async function handleSubmit() {
     return;
   }
 
+  if (automatic.value && new Set(cleanedWorkers.map(w => w.profile)).size < 2) {
+    formError.value = '自动规划需要至少两个不同的执行角色。';
+    return;
+  }
   const parsedTargets = targetsInput.value
     .split(/[,，\n]+/)
     .map((s) => s.trim())
@@ -554,7 +567,10 @@ async function handleSubmit() {
         constraints_note: constraintsNote.value.trim(),
       },
       criteria: cleanedCriteria,
-      workers: cleanedWorkers,
+      planning_mode: automatic.value ? 'auto' : 'fixed',
+      planner: automatic.value ? planner.value : undefined,
+      candidate_profiles: automatic.value ? cleanedWorkers.map(w => w.profile) : [],
+      workers: automatic.value ? [] : cleanedWorkers,
       verifier: verifier.value,
       synthesizer: synthesizer.value,
       timeout_sec: Math.max(
@@ -593,7 +609,7 @@ async function handleSubmit() {
               新建多智能体协作任务
             </h2>
             <p class="text-[11.5px] text-slate-500 dark:text-slate-400">
-              Hermes 原生 Kanban Swarm · 并行查证 → 交叉核验 → 结构化汇总
+              Agno 协作任务 · 并行查证 → 交叉核验 → 结构化汇总
             </p>
           </div>
           <button
@@ -957,7 +973,13 @@ async function handleSubmit() {
             <section class="space-y-3 pt-1 border-t border-slate-200 dark:border-[#2a2f3c]">
               <div class="flex items-center justify-between">
                 <span class="text-[12px] font-medium text-slate-700 dark:text-slate-300">
-                  协作分工（并行 Worker → 核验 → 汇总）
+                  <label class="flex items-center gap-2"><input v-model="automatic" type="checkbox" />自动规划</label>
+                  <label v-if="automatic" class="mt-2 flex items-center gap-2">规划者
+                    <select v-model="planner" class="border rounded p-1 bg-transparent">
+                      <option v-for="p in enabledProfiles" :key="p.name" :value="p.name">{{ p.display_name }}</option>
+                    </select>
+                  </label>
+                  {{ automatic ? '从下方候选角色中分派子任务，再核验与汇总' : '固定分工 · 并行执行、核验与汇总' }}
                 </span>
                 <button
                   v-if="workers.length < 4"
@@ -978,7 +1000,8 @@ async function handleSubmit() {
                 >
                   <select
                     v-model="w.profile"
-                    class="col-span-5 h-8 px-2 rounded-md border border-slate-200 dark:border-[#323846] bg-white dark:bg-[#12151c] text-[12px]"
+                     :class="automatic ? 'col-span-11' : 'col-span-5'"
+                    class="h-8 px-2 rounded-md border border-slate-200 dark:border-[#323846] bg-white dark:bg-[#12151c] text-[12px]"
                   >
                     <option
                       v-for="p in enabledProfiles"
@@ -995,7 +1018,7 @@ async function handleSubmit() {
                     </option>
                   </select>
                   <input
-                    v-model="w.title"
+                    v-if="!automatic" v-model="w.title"
                     type="text"
                     placeholder="该 Worker 负责查证的方向"
                     class="col-span-6 h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-white dark:bg-[#12151c] text-[12px]"

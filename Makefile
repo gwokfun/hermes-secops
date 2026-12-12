@@ -66,9 +66,10 @@ setup: setup-env ## 一键初始化本地开发环境（模板、冻结前端依
 		echo "[setup] installing frozen dependencies via bun.lock ..."; \
 		bun install --frozen-lockfile; \
 	else \
-		$(NPM) install; \
+		$(NPM) install --legacy-peer-deps --no-save dompurify@3 markdown-it@14; \
 	fi
-	$(MAKE) setup-hermes
+	uv venv --allow-existing --python 3.14 .venv
+	uv pip install --python .venv/bin/python -r backend/requirements.txt -r bridge/requirements.txt
 	$(MAKE) check-pydeps
 
 setup-env: ## 仅在缺失时初始化 .env、.env.docker 与 docker/openviking/ov.conf（不覆盖现有配置）

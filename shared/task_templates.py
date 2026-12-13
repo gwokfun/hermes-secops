@@ -13,10 +13,10 @@ from __future__ import annotations
 import copy
 import re
 from datetime import datetime, timedelta
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional
 from zoneinfo import ZoneInfo
 
-from backend.errors import ErrorCode, raise_api_error
+from shared.errors import ErrorCode, raise_api_error
 
 VARIABLE_KEY_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,47}$")
 VARIABLE_TOKEN_RE = re.compile(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]{0,47})\s*\}\}")

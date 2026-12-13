@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
-from backend.errors import ErrorCode, PlatformApiError, raise_api_error
+from shared.errors import ErrorCode, PlatformApiError, raise_api_error
 from bridge.config import bridge_settings
 from bridge.storage import storage, validate_slug
 

@@ -4,5 +4,6 @@ pydantic==2.14.1
 httpx==0.28.1
 websockets==15.0.1
 python-multipart==0.0.32
-agent-client-protocol==1.1.0
 dbos==3.7.0
+mcp==2.3.0
+jsonschema==4.26.0

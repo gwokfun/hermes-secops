@@ -1,7 +1,6 @@
 """In-process Agno execution with one isolated agent per turn."""
 
 import asyncio
-import json
 import os
 import re
 import uuid
@@ -14,12 +13,12 @@ from agno.skills import LocalSkills
 from bridge.storage import storage
 from bridge.config import bridge_settings
 from bridge.openviking_client import openviking_client
-from bridge.mcp_gateway import McpGatewayClient
+from bridge.tool_client import authorized_tools
 
 LIMIT = max(1, int(os.getenv("AGNO_CONCURRENCY", "3")))
 slots = asyncio.Semaphore(LIMIT)
 profile_slots = {}
-gateway = McpGatewayClient()
+
 
 
 def skills_for(name, cfg):
@@ -100,20 +99,6 @@ def build_tools(name, cfg):
             raise PermissionError("技能不可用")
         return skills[skill_name][1]
 
-    async def call_gateway(tool_name: str, arguments: dict):
-        """按授权目录中的完整名称和参数调用网关工具。"""
-        if tool_name not in cfg.get(
-            "gateway_tools", []
-        ) or tool_name not in current().get("gateway_tools", []):
-            raise PermissionError("工具未授权")
-        from jsonschema import validate
-        catalog = storage.get_mcp_gateway_catalog().get("tools", [])
-        item = next((t for t in catalog if t["name"] == tool_name), None)
-        if not item:
-            raise PermissionError("工具不在服务目录中")
-        validate(arguments, item.get("input_schema", {}))
-        return await gateway.call_tool(tool_name, arguments, profile_name=name)
-
     instructions = [cfg.get("soul_md", ""), cfg.get("agents_md", "")]
     if skills:
         tools.append(get_skill_instructions)
@@ -125,14 +110,6 @@ def build_tools(name, cfg):
         "bound_kb_ids"
     ):
         tools.extend([kb_find, kb_overview, kb_read])
-    if cfg.get("gateway_tools"):
-        tools.append(call_gateway)
-        catalog = storage.get_mcp_gateway_catalog().get("tools", [])
-        selected = [t for t in catalog if t.get("name") in cfg["gateway_tools"]]
-        instructions.append(
-            "call_gateway 可用工具及参数 "
-            + json.dumps(selected or cfg["gateway_tools"], ensure_ascii=False)
-        )
     return tools, instructions
 
 
@@ -156,7 +133,12 @@ async def execute(name, prompt, emit=None, planning=False):
             if planning
             else build_tools(name, cfg)
         )
-        for srv in [] if planning else cfg.get("mcp_servers", []):
+        external_servers = [] if planning else list(cfg.get("mcp_servers", []))
+        if not planning:
+            toolkit = await stack.enter_async_context(authorized_tools(name, external_servers))
+            if toolkit is not None:
+                tools.append(toolkit)
+        for srv in external_servers:
             if not srv.get("tools") or srv.get("status") == "error" or srv.get("transport") not in (
                 "http",
                 "sse",

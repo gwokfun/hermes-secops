@@ -414,6 +414,7 @@ export interface McpGatewayZoneSummary {
 }
 
 export interface McpGatewayToolItem {
+  agent_enabled?: boolean;
   name: string;
   network_zone: string;
   network_label: string;

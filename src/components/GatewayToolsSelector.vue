@@ -129,7 +129,7 @@ function toggleTool(toolName: string) {
 
 function toggleServiceGroup(group: ServiceGroup) {
   const next = new Set(props.modelValue);
-  const targets = group.visibleTools.map((t) => t.name);
+  const targets = group.visibleTools.filter(t => t.agent_enabled !== false).map((t) => t.name);
   const allChecked = targets.every((n) => next.has(n));
   if (allChecked) {
     for (const n of targets) next.delete(n);
@@ -141,7 +141,7 @@ function toggleServiceGroup(group: ServiceGroup) {
 
 function selectAllReadOnly() {
   const readOnlyNames = (props.catalog?.tools || [])
-    .filter((t) => t.risk_level === 'low')
+    .filter((t) => t.risk_level === 'low' && t.agent_enabled !== false)
     .map((t) => t.name);
   emit('update:modelValue', readOnlyNames);
 }
@@ -323,6 +323,7 @@ function clearAll() {
               <input
                 type="checkbox"
                 class="mt-0.5 rounded border-slate-300"
+                :disabled="t.agent_enabled === false && !selectedSet.has(t.name)"
                 :checked="selectedSet.has(t.name)"
                 @change="toggleTool(t.name)"
               />
@@ -330,7 +331,7 @@ function clearAll() {
                 <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                   <Server class="w-3 h-3 text-[#1476ff] shrink-0" />
                   <span class="font-mono text-[12px] font-medium text-slate-900 dark:text-slate-100">
-                    {{ toolDisplayName(t) }}
+                    {{ toolDisplayName(t) }} <span v-if="t.agent_enabled === false">（已停用）</span>
                   </span>
                   <span class="text-[11px] text-slate-500 dark:text-slate-400">
                     所在网络：{{ networkZoneLabel(t.network_zone) }}
@@ -352,7 +353,7 @@ function clearAll() {
       </div>
 
       <p class="text-[11.5px] text-slate-400">
-        运行时将通过独立只读代理向该 Profile 严格下发已勾选的网关工具白名单，未勾选工具在 Agno / Swarm 中不可见且调用会被拦截。
+        后端按角色授权下发工具，调用前再次校验。撤权立即阻止新调用，新增授权在下一回合生效。
       </p>
     </template>
   </div>

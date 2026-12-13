@@ -18,7 +18,7 @@
 - **实时通道**：WebSocket 保持 **1:1 透传**，通过单调递增 `seq` 与 `after_seq` 游标保证断线重连无损补帧。
 - **固定端口布局**：
   - `3000`：`server.ts`（Express 代理 + Vue SPA 宿主，对外入口）
-  - `18080`：`backend/main.py`（极简 FastAPI 平台后端；**严禁占用 8000**）
+  - `18080`：`backend/main.py`（FastAPI 业务后端，负责安全运营、剧本与定时调度；**严禁占用 8000**）
   - `19000`：`bridge/main.py`（独立 Agent-Bridge；容器部署时仅内网 `expose`，不对宿主机暴露）
   - `1933`：`openviking`（独立 OpenViking 服务容器；容器部署时仅内网 `expose`，启用 `trusted` 模式按 Profile 透传身份头，不对宿主机暴露）
   - `18999`：`bridge/fake_openai_server.py`（仅开发/测试用的零成本本地 Mock OpenAI LLM）

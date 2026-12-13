@@ -11,7 +11,7 @@
 ## 2. 核心架构设计
 
 ### 2.1 为什么选择 DBOS Transact + Agno
-1. **零额外容器与进程**：DBOS Transact 作为 Python 库直接嵌入 `bridge/main.py`（`19000`），持久化状态落地于 `WORKFLOW_DATA_DIR/dbos_playbooks.sqlite`（启用 `WAL` 模式与 `busy_timeout=5000`），与平台业务库 `bridge.db` 解耦互不阻塞。
+1. 剧本 DBOS 嵌入 `backend/main.py`（18080），系统库位于 `BACKEND_DATA_DIR/workflows/dbos_playbooks.sqlite`。剧本、版本、审批及步骤记录保存在 `business.db`。
 2. **原生持久等待与断点恢复**：
    - 使用 `@DBOS.workflow()` 编排剧本主干与并行子分支，使用 `@DBOS.step()` 封装所有非确定性 I/O（HTTP、MCP、受控脚本、智能体调用）。
    - 人工审批（HITL）采用纯开源 MIT 原语 `await DBOS.recv_async(topic, timeout_seconds)` 与 `await DBOS.send_async(run_id, payload, topic)` 实现；等待期间不占用线程或协程池，服务重启后自动从当前步骤恢复。

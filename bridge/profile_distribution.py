@@ -23,7 +23,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from backend.errors import ErrorCode, raise_api_error
+from shared.errors import ErrorCode, raise_api_error
 
 try:
     import yaml as _pyyaml  # type: ignore

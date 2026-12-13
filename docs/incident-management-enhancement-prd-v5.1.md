@@ -384,7 +384,7 @@
 
 | 能力域 | Demo 原型现状 | 生产环境改造方案（必选 / 推荐） |
 | :--- | :--- | :--- |
-| **关系型主库与索引** | 单机 SQLite（`bridge.db`） | 迁移至 **PostgreSQL 16+**（高可用主从），JSON 字段改用 `JSONB` + GIN 索引；海量原始告警按月分区或冷热分离至 **OpenSearch / ClickHouse** |
+| **关系型主库与索引** | 单机 SQLite（`business.db`） | 迁移至 **PostgreSQL 16+**（高可用主从），JSON 字段改用 `JSONB` + GIN 索引；海量原始告警按月分区或冷热分离至 **OpenSearch / ClickHouse** |
 | **查找表高性能匹配** | 每次全表遍历内存匹配（单表上限 500 条） | 生产支持万级条目：精确值加载至 **Redis Set/Hash**，CIDR 网段在服务端维护内存 **Radix Tree / Pytricia** 并通过 Redis Pub/Sub 秒级热刷新 |
 | **高吞吐告警接入与规则引擎** | HTTP 同步写入 + 进程内规则串行评估 | 前端接入 **Kafka / Pulsar** 削峰，消费者池异步执行规则匹配与指纹折叠；为 `trigger_triage` / `trigger_playbook` 增加**冷却时间窗（Cooldown）与防循环触发熔断器**，避免告警风暴打爆 LLM 配额 |
 | **MCP Gateway 真实富化对接** | 内置 `local_mcp_gateway.py` 确定性模拟 | 配置生产 `MCP_GATEWAY_URL` + mTLS/Bearer 鉴权；在 Gateway 内接入真实商业 TI（微步/VirusTotal/AlienVault）、企业 CMDB、RDAP 与边界 WAF；**必须增加 Redis TTL 缓存（如 IP 1h / Hash 24h / CMDB 15m）、单源超时（3–5s）与限流熔断**，避免商业 API 配额耗尽 |

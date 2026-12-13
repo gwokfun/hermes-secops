@@ -18,10 +18,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from backend.errors import ErrorCode, raise_api_error
+from shared.errors import ErrorCode, raise_api_error
 from bridge.config import bridge_settings
 from bridge.storage import SLUG_RE, storage, validate_slug
-from bridge.task_templates import (
+from shared.task_templates import (
     DEFAULT_SWARM_TIMEOUT_SEC,
     render_single_pass,
     resolve_template_variables,

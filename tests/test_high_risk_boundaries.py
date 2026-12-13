@@ -39,6 +39,7 @@ import httpx
 from bridge.main import _validate_structured_output
 from bridge.openviking_client import OpenVikingClient
 from bridge.storage import BridgeStorage
+from backend.storage import BusinessStorage
 
 
 ASSUMPTIONS = [
@@ -602,7 +603,8 @@ async def b8_session_mcp_and_history_boundaries() -> str:
             async def events(*args, **kwargs):
                 yield SimpleNamespace(event="RunContent", content="ok")
 
-            with patch.object(runtime, "storage", st), patch("agno.tools.mcp.MCPTools") as factory, patch.object(runtime.Agent, "arun", events):
+            from contextlib import nullcontext
+            with patch.object(runtime, "authorized_tools",return_value=nullcontext(None)), patch.object(runtime, "storage", st), patch("agno.tools.mcp.MCPTools") as factory, patch.object(runtime.Agent, "arun", events):
                 factory.return_value.__aenter__.side_effect = ConnectionError("offline")
                 assert await runtime.execute("incident-triage", "test") == "ok"
                 args = factory.call_args.kwargs
@@ -799,7 +801,7 @@ async def b11_container_parity_and_runtime_invariants() -> str:
     secops_df = (root / "docker" / "secops" / "Dockerfile").read_text(encoding="utf-8")
     assert "FROM node:24-slim AS runtime" in secops_df
     assert "--python 3.14" in secops_df
-    assert "HERMES_LOCKED_VERSION" not in secops_df and "COPY bridge ./bridge" in secops_df
+    assert "HERMES_LOCKED_VERSION" not in secops_df and "COPY bridge ./bridge" not in secops_df and "COPY shared ./shared" in secops_df
     assert 'OPENVIKING_LOCKED_VERSION="0.5.6.2"' in secops_df
     assert "COPY public ./public" not in secops_df
     assert "firebase-applet-config.json" in secops_df
@@ -2241,15 +2243,15 @@ async def b22_derived_lineage_and_diff_schema_parity() -> str:
 
 async def b23_mcp_gateway_catalog_cross_network_allowlist_and_secret_isolation() -> str:
     from backend.mock_bridge import MockBridgeStore
-    import bridge.mcp_gateway as gw_mod
-    from bridge.mcp_gateway import (
+    import shared.mcp_gateway as gw_mod
+    from shared.mcp_gateway import (
         McpGatewayClient,
         build_catalog_view,
         infer_tool_risk,
         mask_gateway_endpoint,
         parse_gateway_tool_name,
     )
-    from bridge.local_mcp_gateway import CATALOG_TOOLS as GATEWAY_TOOLS
+    from backend.secops.local_mcp_gateway import CATALOG_TOOLS as GATEWAY_TOOLS
 
     root = Path(__file__).resolve().parent.parent
 
@@ -2300,8 +2302,7 @@ async def b23_mcp_gateway_catalog_cross_network_allowlist_and_secret_isolation()
             )
         return httpx.Response(404)
 
-    gw_settings = replace(
-        storage_mod.bridge_settings,
+    gw_settings = gw_mod.GatewaySettings(
         mcp_gateway_url="http://gw.secops.internal:19100/mcp",
         mcp_gateway_token="vrf-gw-bearer-secret",
         mcp_gateway_timeout_sec=10,
@@ -2318,43 +2319,12 @@ async def b23_mcp_gateway_catalog_cross_network_allowlist_and_secret_isolation()
     assert all(a == "Bearer vrf-gw-bearer-secret" for a in seen_auth), seen_auth
     assert any(t["name"] == "out-net/waf/getlogs" and t["service_type"] == "waf" for t in fetched["tools"])
 
-    # Per-profile authorization is rechecked before each in-process gateway call.
-    with tempfile.TemporaryDirectory(prefix="vrf-b23-") as tmpdir:
-        tmp_root = Path(tmpdir)
-        tmp_settings = replace(
-            storage_mod.bridge_settings,
-            data_dir=tmp_root / "bridge_data",
-            profiles_dir=tmp_root / "bridge_data" / "profiles",
-            openviking_dir=tmp_root / "bridge_data" / "openviking",
-            db_path=tmp_root / "bridge_data" / "bridge.db",
-            mcp_gateway_url="http://127.0.0.1:19100/mcp",
-            mcp_gateway_token="vrf-super-secret-gw-tok",
-        )
-        with patch.object(storage_mod, "bridge_settings", tmp_settings):
-            st = BridgeStorage()
-            cfg = st.get_profile_config("incident-triage")
-            assert cfg is not None
-            cfg["gateway_tools"] = ["waf/list_rules", "out-net/waf/getlogs"]
-            st._write_profile_files(cfg)
-            st.save_mcp_gateway_catalog(fetched)
-            with patch.object(runtime, "storage", st), patch.object(runtime.gateway, "call_tool") as call:
-                tools = {t.__name__: t for t in runtime.build_tools("incident-triage", cfg)[0]}
-                assert "call_gateway" in tools
-                denied = ["siem/search_alerts", "out-net/agent/run_task"]
-                st._write_profile_files({**cfg, "gateway_tools": []})
-                for tool_name in [*denied, "out-net/waf/getlogs"]:
-                    try:
-                        await tools["call_gateway"](tool_name, {})
-                    except PermissionError:
-                        pass
-                    else:
-                        raise AssertionError(tool_name)
-                call.assert_not_called()
-            assert tmp_settings.mcp_gateway_token not in (st.profile_dir("incident-triage") / "profile_meta.json").read_text()
-
-            env_path = st.profile_dir("incident-triage") / ".env"
-            if env_path.exists():
-                assert "MCP_GATEWAY_TOKEN" not in env_path.read_text(encoding="utf-8")
+    # Agent processes no longer receive an upstream client or its credential.
+    assert not hasattr(storage_mod.bridge_settings,"mcp_gateway_token")
+    assert not hasattr(runtime,"gateway")
+    with patch.object(runtime, "skills_for", return_value={}):
+        assert not runtime.build_tools("incident-triage",{"gateway_tools":["demo/one"]})[0]
+    assert "MCP_GATEWAY_TOKEN" not in (root / "bridge/tool_client.py").read_text()
 
     # 5. Schema parity: real build_catalog_view <-> MockBridgeStore <-> src/types.ts
     real_view = build_catalog_view(fetched, [{"name": "incident-triage", "gateway_tools": ["out-net/waf/getlogs"]}])
@@ -2391,10 +2361,10 @@ async def b24_task_center_templates_scheduler_and_timeouts() -> str:
     from zoneinfo import ZoneInfo
 
     import bridge.config as cfg_mod
-    import bridge.scheduler_service as sched_mod
+    import backend.scheduler.scheduler_service as sched_mod
     from backend.mock_bridge import MockBridgeStore
-    from bridge.scheduler_service import TaskSchedulerService, compute_next_runs, parse_cron_expr
-    from bridge.task_templates import (
+    from backend.scheduler.scheduler_service import TaskSchedulerService, compute_next_runs, parse_cron_expr
+    from shared.task_templates import (
         BUILTIN_SINGLE_TASK_TEMPLATES,
         DEFAULT_SINGLE_TASK_TIMEOUT_SEC,
         DEFAULT_SWARM_TIMEOUT_SEC,
@@ -2488,7 +2458,7 @@ async def b24_task_center_templates_scheduler_and_timeouts() -> str:
             db_path=tmp_root / "bridge_data" / "bridge.db",
         )
         with patch.object(storage_mod, "bridge_settings", tmp_settings):
-            st = BridgeStorage()
+            st = BusinessStorage(tmp_root)
             with patch.object(sched_mod, "storage", st):
                 sched_s = st.create_scheduled_task(
                     {
@@ -2597,7 +2567,7 @@ async def b24_task_center_templates_scheduler_and_timeouts() -> str:
 
 
 async def b25_playbook_dsl_validation_and_safe_expr_sandbox() -> str:
-    from bridge.playbook_dsl import (
+    from backend.workflow.playbook_dsl import (
         ALL_NODE_TYPES,
         NODE_CATALOG,
         evaluate_safe_expression,
@@ -2687,7 +2657,7 @@ async def b25_playbook_dsl_validation_and_safe_expr_sandbox() -> str:
 async def b26_playbook_storage_seed_and_scheduler_target() -> str:
     from backend.errors import PlatformApiError
     from backend.mock_bridge import MockBridgeStore
-    from bridge.scheduler_service import TaskSchedulerService
+    from backend.scheduler.scheduler_service import TaskSchedulerService
 
     with tempfile.TemporaryDirectory(prefix="vrf-pb-b26-") as tmpdir:
         tmp_root = Path(tmpdir)
@@ -2699,7 +2669,7 @@ async def b26_playbook_storage_seed_and_scheduler_target() -> str:
             db_path=tmp_root / "bridge.db",
         )
         with patch.object(storage_mod, "bridge_settings", tmp_settings):
-            st = BridgeStorage()
+            st = BusinessStorage(tmp_root)
 
             # 1. Seed playbooks exist and cannot be deleted
             pbs = st.list_playbooks()
@@ -2767,7 +2737,7 @@ async def b26_playbook_storage_seed_and_scheduler_target() -> str:
             assert decided["status"] == "approved" and decided["decided_by"] == "vrf-admin"
 
             # 3. Scheduler target_type='playbook' validation, overlap skip, and dispatch
-            with patch("bridge.scheduler_service.storage", st):
+            with patch("backend.scheduler.scheduler_service.storage", st):
                 sched_pb = st.create_scheduled_task(
                     {
                         "id": "vrf-sched-pb-b26",
@@ -2824,7 +2794,7 @@ async def b26_playbook_storage_seed_and_scheduler_target() -> str:
 
 
 async def b27_ioc_extractor_refang_and_false_positive_guards() -> str:
-    from bridge.ioc_extractor import extract_iocs, normalize_artifact_value, refang_text
+    from backend.secops.ioc_extractor import extract_iocs, normalize_artifact_value, refang_text
 
     # 1. Refang defanged protocols/dots/brackets
     sample = (
@@ -2868,7 +2838,7 @@ async def b27_ioc_extractor_refang_and_false_positive_guards() -> str:
 
 
 async def b28_incident_state_machine_folding_correlation_and_mock_parity() -> str:
-    from bridge.incident_service import IncidentService
+    from backend.secops.incident_service import IncidentService
 
     with tempfile.TemporaryDirectory(prefix="vrf-inc-b28-") as tmpdir:
         tmp_root = Path(tmpdir)
@@ -2880,7 +2850,7 @@ async def b28_incident_state_machine_folding_correlation_and_mock_parity() -> st
             db_path=tmp_root / "bridge.db",
         )
         with patch.object(storage_mod, "bridge_settings", tmp_settings):
-            st = BridgeStorage()
+            st = BusinessStorage(tmp_root)
             svc = IncidentService(st)
 
             # 1. Seed integrity: 2 seed incidents & 4 seed alerts
@@ -2998,7 +2968,7 @@ async def b28_incident_state_machine_folding_correlation_and_mock_parity() -> st
 
 
 async def b29_incident_p1_ioc_drilldown_and_batch_triage_boundaries() -> str:
-    from bridge.incident_service import IncidentService
+    from backend.secops.incident_service import IncidentService
 
     with tempfile.TemporaryDirectory(prefix="vrf-inc-b29-") as tmpdir:
         tmp_root = Path(tmpdir)
@@ -3010,7 +2980,7 @@ async def b29_incident_p1_ioc_drilldown_and_batch_triage_boundaries() -> str:
             db_path=tmp_root / "bridge.db",
         )
         with patch.object(storage_mod, "bridge_settings", tmp_settings):
-            st = BridgeStorage()
+            st = BusinessStorage(tmp_root)
             svc = IncidentService(st)
 
             # 1. Ingest 3 alerts with distinct severities sharing IOC 198.51.100.201
@@ -3161,7 +3131,7 @@ async def b29_incident_p1_ioc_drilldown_and_batch_triage_boundaries() -> str:
 
 
 async def b30_incident_followup_notes_human_lock_and_playbook_writeback() -> str:
-    from bridge.incident_service import IncidentService
+    from backend.secops.incident_service import IncidentService
 
     with tempfile.TemporaryDirectory(prefix="vrf-inc-b30-") as tmpdir:
         tmp_root = Path(tmpdir)
@@ -3173,7 +3143,7 @@ async def b30_incident_followup_notes_human_lock_and_playbook_writeback() -> str
             db_path=tmp_root / "bridge.db",
         )
         with patch.object(storage_mod, "bridge_settings", tmp_settings):
-            st = BridgeStorage()
+            st = BusinessStorage(tmp_root)
             svc = IncidentService(st)
 
             inc = svc.create_incident(
@@ -3313,7 +3283,7 @@ async def b30_incident_followup_notes_human_lock_and_playbook_writeback() -> str
 
 
 async def b31_lookup_tables_and_automation_rules_boundaries() -> str:
-    from bridge.incident_service import IncidentService
+    from backend.secops.incident_service import IncidentService
 
     with tempfile.TemporaryDirectory(prefix="vrf-inc-b31-") as tmpdir:
         tmp_root = Path(tmpdir)
@@ -3325,7 +3295,7 @@ async def b31_lookup_tables_and_automation_rules_boundaries() -> str:
             db_path=tmp_root / "bridge.db",
         )
         with patch.object(storage_mod, "bridge_settings", tmp_settings):
-            st = BridgeStorage()
+            st = BusinessStorage(tmp_root)
             svc = IncidentService(st)
 
             # 1. Seed lookup tables & automation rules exist and cannot be deleted (403 FORBIDDEN)
@@ -3461,8 +3431,8 @@ async def b31_lookup_tables_and_automation_rules_boundaries() -> str:
 
 async def b32_enrichment_checklist_commands_and_metrics_boundaries() -> str:
     from backend.mock_bridge import MockBridgeStore
-    from bridge.incident_service import IncidentService
-    from bridge.local_mcp_gateway import (
+    from backend.secops.incident_service import IncidentService
+    from backend.secops.local_mcp_gateway import (
         simulate_asset_lookup,
         simulate_ioc_enrichment,
         simulate_whois_lookup,
@@ -3488,7 +3458,7 @@ async def b32_enrichment_checklist_commands_and_metrics_boundaries() -> str:
             db_path=tmp_root / "bridge.db",
         )
         with patch.object(storage_mod, "bridge_settings", tmp_settings):
-            st = BridgeStorage()
+            st = BusinessStorage(tmp_root)
             svc = IncidentService(st)
 
             # 2. Seed checklist tasks exist & new incident task lifecycle persists + appears in KB archive
@@ -3600,12 +3570,15 @@ async def b33_upgrade_conversations() -> str:
 
 
 async def b34_retired_gateway_routes() -> str:
-    from bridge.mcp_gateway import McpGatewayClient, normalize_gateway_tool
+    from shared.mcp_gateway import McpGatewayClient, normalize_gateway_tool
     route = "out-net/agent/run_task"
     assert normalize_gateway_tool({"name": route}) is None
     assert normalize_gateway_tool({"name": "out-net/waf/getlogs"})
-    with patch.object(storage_mod.storage, "_get_kv", return_value={"tools": [{"name": route}]}):
-        assert storage_mod.storage.get_mcp_gateway_catalog()["tools"] == []
+    from backend.tools.policy import ToolPolicy
+    with tempfile.TemporaryDirectory(prefix="vrf-retired-") as tmp:
+        store = ToolPolicy(Path(tmp)/"test.db")
+        with patch.object(store, "state",return_value={"tools":[{"name":route}]}):
+            assert store.catalog()["tools"] == []
     with patch("httpx.AsyncClient") as network:
         try:
             await McpGatewayClient().call_tool(route, {})
@@ -3751,6 +3724,113 @@ async def b35_secops_kb_corpus_sync_to_openviking_and_platform() -> str:
     return "verified 12-doc SecOps corpus across 6 directions, direct OpenViking HTTP sync, & platform KB sync"
 
 
+async def b36_platform_split() -> str:
+    import sqlite3
+    from backend.secops.incident_service import IncidentService
+    from bridge.main import app as runtime
+    from scripts.migrate_business import TABLES, migrate
+
+    routes = {r.path for r in runtime.routes}
+    assert "/internal/v1/single" in routes
+    assert not any(p.startswith(("/api/v1/alerts", "/api/v1/incidents", "/api/v1/playbooks",
+                                 "/api/v1/scheduled-tasks", "/ws/v1/playbooks")) for p in routes)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=runtime), base_url="http://test") as client:
+        assert (await client.post("/internal/v1/single", json={"trigger_source": "schedule"})).status_code == 401
+    with tempfile.TemporaryDirectory(prefix="vrf-split-") as tmp:
+        root = Path(tmp)
+        legacy = BusinessStorage(root)
+        IncidentService(legacy)
+        with sqlite3.connect(legacy.db_path) as db:
+            db.execute("CREATE TABLE conversations(id TEXT)")
+            db.execute("UPDATE incidents SET title='vrf-check-migration'")
+        original = legacy.db_path.read_bytes()
+        counts = migrate(legacy.db_path, root / "destination")
+        assert counts["incidents"] > 0 and counts["playbooks"] > 0
+        assert original == legacy.db_path.read_bytes()
+        with sqlite3.connect(root / "destination/business.db") as db:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            assert set(TABLES) <= tables and "conversations" not in tables
+            assert db.execute("SELECT title FROM incidents LIMIT 1").fetchone()[0] == "vrf-check-migration"
+        try:
+            migrate(legacy.db_path, root / "destination")
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError("migration must not overwrite an existing business database")
+    return "runtime routes isolated, service token required, 15 business tables migrated without agent data or overwrite"
+
+
+async def b37_backend_tool_proxy() -> str:
+    from fastapi import FastAPI
+    from unittest.mock import AsyncMock
+    from backend.tools import proxy
+    from backend.tools.policy import ToolPolicy, alias
+    from shared.mcp_gateway import normalize_gateway_tool
+
+    app = FastAPI()
+    app.include_router(proxy.router)
+    app.mount("/internal/mcp", proxy.endpoint)
+    tools = [normalize_gateway_tool({"name":name,"inputSchema":{"type":"object","required":["value"]}})
+             for name in ("demo/one","demo/two")]
+    profile = "vrf-proxy"
+    with tempfile.TemporaryDirectory(prefix="vrf-proxy-") as tmp:
+        store = ToolPolicy(Path(tmp)/"business.db")
+        with store.db() as db:
+            db.execute("INSERT INTO gateway_state VALUES('catalog',?)",(json.dumps({"tools":tools}),))
+        profiles = AsyncMock(return_value=[{"name":profile,"gateway_tools":["demo/one"]}])
+        with patch("backend.tools.policy.runtime_client.profiles", profiles):
+            await store.bootstrap()
+            await ToolPolicy(store.path).bootstrap()
+            profiles.assert_awaited_once()
+
+        dispatch = AsyncMock(return_value={"ok":True,"output_text":"accepted"})
+        async with (
+            proxy.manager.run(),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://127.0.0.1") as client,
+        ):
+            with patch.object(proxy,"policy",return_value=store), patch.object(proxy.gateway,"call_tool",dispatch):
+                body = {"profile":profile}
+                assert (await client.post("/internal/mcp-token",json=body)).status_code == 401
+                auth = {"X-Bridge-Token":proxy.settings.bridge_service_token}
+                issued = await client.post("/internal/mcp-token",json=body,headers=auth)
+                token = issued.json()["token"]
+                headers = {"Authorization":f"Bearer {token}","Accept":"application/json, text/event-stream",
+                           "X-SecOps-Profile":"vrf-other"}
+                assert (await client.post("/internal/mcp/",json={})).status_code == 401
+
+                async def rpc(method, params):
+                    response = await client.post("/internal/mcp/",headers=headers,
+                        json={"jsonrpc":"2.0","id":1,"method":method,"params":params})
+                    data = response.json()
+                    assert "result" in data, data
+                    return data["result"]
+
+                async def invoke(name, args):
+                    return await rpc("tools/call",{"name":alias(name),"arguments":args})
+
+                visible = await rpc("tools/list",{})
+                assert [t["name"] for t in visible["tools"]] == [alias("demo/one")]
+                assert (await invoke("demo/two",{"value":1}))["isError"]
+                assert (await invoke("demo/one",{}))["isError"]
+                store.toggle("demo/one",False,"vrf-admin")
+                assert (await invoke("demo/one",{"value":1}))["isError"]
+                dispatch.assert_not_awaited()
+                store.toggle("demo/one",True,"vrf-admin")
+                assert (await invoke("demo/one",{"value":1}))["content"][0]["text"] == "accepted"
+                store.save(profile,[],True,"vrf-admin")
+                assert (await invoke("demo/one",{"value":1}))["isError"]
+                assert (await rpc("tools/list",{}))["tools"] == []
+                dispatch.assert_awaited_once_with("demo/one",{"value":1},profile_name=profile)
+                assert (await client.post("/internal/mcp-token",json=body,headers=auth)).json()["token"] is None
+                proxy.runs[token] = replace(proxy.runs[token],expires=0)
+                assert (await client.post("/internal/mcp/",headers=headers,json={})).status_code==401
+                await client.delete("/internal/mcp-token",headers=headers)
+                assert token not in proxy.runs
+        with store.db() as db:
+            assert db.execute("SELECT count(*) FROM gateway_audit WHERE decision='denied'").fetchone()[0] >= 3
+    return "native MCP list/call, profile binding, schema, live revocation, disable, expiry and audit"
+
+
 async def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="SecOps v1.2 High-Risk Boundary Suite (L4-lite)")
     parser.add_argument("--report-json", default="", help="Optional path to write JSON evidence")
@@ -3791,6 +3871,8 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("L4-B32", "MCP Gateway IOC富化、事件处置清单、行内斜杠指令白名单、SOC指标计算与MockBridge契约", b32_enrichment_checklist_commands_and_metrics_boundaries),
         ("L4-B33", "历史会话升级与重启持久化", b33_upgrade_conversations),
         ("L4-B34", "旧委派工具的发现、缓存和直调均拒绝", b34_retired_gateway_routes),
+        ("L4-B37", "Backend MCP 授权代理与撤权", b37_backend_tool_proxy),
+        ("L4-B36", "后端业务库迁移与运行时边界", b36_platform_split),
         ("L4-B35", "仓库安全运营默认知识库语料完整性与 OpenViking/主平台幂等增量同步", b35_secops_kb_corpus_sync_to_openviking_and_platform),
     ]
 

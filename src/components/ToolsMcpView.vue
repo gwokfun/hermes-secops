@@ -215,6 +215,22 @@ async function loadInitial() {
   }
 }
 
+async function toggleAgentAccess(tool: McpGatewayToolItem) {
+  const enable = !tool.agent_enabled;
+  const action = enable ? '恢复已授权智能体的调用权限' : '立即阻止所有智能体的新调用';
+  if (!window.confirm(`${tool.name} 将${action}。管理员测试和剧本不受影响。确认继续？`)) return;
+  try {
+    const result = await platformApi.setGatewayAgentAccess(tool.name, enable);
+    gatewayCatalog.value = result;
+    if (activeGatewayTool.value?.name === tool.name) {
+      activeGatewayTool.value = result.tools.find(t => t.name === tool.name) || null;
+    }
+    emit('toast', enable ? '已恢复智能体调用' : '已停用智能体调用', 'success');
+  } catch (error) {
+    emit('toast', error instanceof Error ? error.message : '更新失败', 'warn');
+  }
+}
+
 async function handleSyncGateway() {
   if (!canSyncGateway.value) {
     emit('toast', '仅管理员可执行 Gateway 目录同步', 'warn');
@@ -724,6 +740,7 @@ onMounted(() => {
                         class="font-mono text-[13px] font-semibold text-slate-900 dark:text-slate-100 group-hover:text-[#1476ff] truncate"
                       >
                         {{ toolDisplayName(t) }}
+                        <span v-if="t.agent_enabled === false" class="text-amber-600 text-xs">智能体已停用</span>
                       </span>
                     </div>
 
@@ -933,6 +950,7 @@ onMounted(() => {
       :tool="activeGatewayTool"
       :profiles="profiles"
       :user-role="userRole"
+      @toggle-access="toggleAgentAccess"
       @close="activeGatewayTool = null"
       @toast="(msg, type) => emit('toast', msg, type)"
     />

@@ -13,9 +13,9 @@
 
 ### 1.2 架构决策
 - **原生内嵌优先**：在现有平台中构建原生「告警与事件管理中心（Alert & Incident Hub）」，参考 **Tracecat** 的 `Case + Agent Verdict + Approval Gate` 模型与 **FIR** 的自动 IOC/Artifact 提取机制，不引入 6 容器外部 DFIR-IRIS，避免跨系统切屏与高资源开销。
-- **容器拓扑务实原则**：三容器拓扑（`secops` / `agent-runtime` / `openviking`）并非不可突破的红线，但现阶段各模块共享同一 `bridge.db` SQLite 与进程内 DBOS 调度，**非必要不拆容器**；代码层保持高内聚（`bridge/ioc_extractor.py`、`bridge/incident_service.py`），在生产或高并发 SIEM 接入阶段可按模块边界平滑拆分为独立服务容器。
+- 维持三容器部署。事件与告警由 `backend/secops/` 管理，与剧本共享 Backend 业务库。智能体通过接口调用，Bridge 独立存储运行数据。
 - **单管理员简化原则**：面向内部单管理员原型验证，**不堆砌多角色 RBAC 权限矩阵**；仅保留系统级最小安全边界（`X-Bridge-Token` 内部鉴权、参数化 SQL、输入格式校验、操作人审计留痕）。
-- **零重复造轮子**：复用已有 DBOS `playbook_runtime` 与 `playbook_approvals` 作为统一的 HITL 审批门禁；复用现有内部 MCP Gateway（`bridge/mcp_gateway.py` + `bridge/local_mcp_gateway.py`）暴露 `incident/*` 原生工具。
+- **零重复造轮子**：复用已有 DBOS `playbook_runtime` 与 `playbook_approvals` 作为统一的 HITL 审批门禁；复用现有内部 MCP Gateway（`shared/mcp_gateway.py` + `backend/secops/local_mcp_gateway.py`）暴露 `incident/*` 原生工具。
 
 ---
 
@@ -38,7 +38,7 @@
 
 ---
 
-## 3. 核心数据模型规范（SQLite `bridge.db` 新增 5 张独立表）
+## 3. 核心数据模型规范（SQLite `business.db` 新增 5 张独立表）
 
 严格零侵入存量表（不修改 `conversations`、`tasks`、`swarm_index`、`playbooks`、`playbook_runs`、`playbook_approvals`、`kv_state`），所有查询强制参数化。
 
@@ -116,7 +116,7 @@
   - `resolved -> closed|triaging`
   - `closed|false_positive -> triaging`（允许 Reopen 并记录审计时间线）
 
-### 4.2 自动 IOC 提取规则（`bridge/ioc_extractor.py`）
+### 4.2 自动 IOC 提取规则（`backend/secops/ioc_extractor.py`）
 - Defang 还原：`hxxp://`/`hxxps://` → `http://`/`https://`，`[.]` → `.`，`[:]` → `:`，`[@]` → `@`。
 - IPv4/IPv6 使用 `ipaddress.ip_address()` 校验，过滤版本号（如 `v1.2.3.4`）与 `0.0.0.0`，自动标注 `is_internal`。
 - 域名过滤常见代码/文档/可执行文件扩展名（`.py`, `.js`, `.ts`, `.vue`, `.json`, `.yaml`, `.log`, `.md`, `.exe`, `.dll`, `.sh`, `.txt`, `.csv` 等）。
@@ -146,7 +146,7 @@
   - `POST /api/v1/incidents/{incident_id}/actions/archive-kb`（生成复盘 Markdown 写入 OpenViking KB）
 
 ### 5.2 内部 MCP Gateway 工具族（`incident/*`）
-在 `bridge/mcp_gateway.py` 注册 `incident` 服务分类，并在 `bridge/local_mcp_gateway.py` 提供 6 个工具（默认授权给 `incident-triage`）：
+在 `shared/mcp_gateway.py` 注册 `incident` 服务分类，并在 `backend/secops/local_mcp_gateway.py` 提供 6 个工具（默认授权给 `incident-triage`）：
 - `incident/list_open`（只读，`low`）
 - `incident/get_detail`（只读，`low`）
 - `incident/list_alerts`（只读，`low`）
@@ -168,7 +168,7 @@
 
 | 能力域 | Demo 原型实现 | 企业生产改造建议 |
 | :--- | :--- | :--- |
-| **持久化存储** | 单机 SQLite (`bridge.db`) | PostgreSQL / OpenSearch（告警冷热分层 + 事件事务主库） |
+| **持久化存储** | 单机 SQLite (`business.db`) | PostgreSQL / OpenSearch（告警冷热分层 + 事件事务主库） |
 | **告警接入与降噪** | 同步 `POST /api/v1/alerts` + 指纹折叠 | Kafka / Pulsar 削峰 + Flink/规则引擎时间窗聚合 + 上游 SIEM 双向状态同步 |
 | **鉴权与多租户** | 单管理员 + `X-Bridge-Token` | 企业 SSO/OIDC + 按安全域/业务线细粒度数据权限 + 审批双人复核 |
 | **IOC 富化与处置** | 本地正则提取 + 内置 MCP 网关 | 对接商业威胁情报（VT/微步/AlienVault）定时回刷 + 企业 SOAR/工单系统双向回调 |

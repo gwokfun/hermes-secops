@@ -4,56 +4,26 @@ import ast
 import asyncio
 import json
 import logging
-import os
-import re
 import sys
 import time
 import uuid
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from dbos import DBOS, DBOSConfig, Queue, SetWorkflowID
 
-from bridge.storage import incident_service, storage
-from bridge.playbook_dsl import (
+from backend.services import incident_service, storage
+from backend.workflow.playbook_dsl import (
     PlaybookNode,
+    render_template_value as _render_template_value,
     TRIGGER_NODE_TYPES,
     evaluate_safe_expression,
     validate_playbook_dsl,
 )
 
-logger = logging.getLogger("bridge.playbook_runtime")
-
-_TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}")
-
+logger = logging.getLogger("backend.workflow.playbook_runtime")
 
 def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-
-
-def _resolve_path_in_ctx(path_str: str, ctx: Dict[str, Any]) -> Any:
-    parts = [p for p in path_str.strip().split(".") if p]
-    curr: Any = ctx
-    for p in parts:
-        if isinstance(curr, dict):
-            curr = curr.get(p)
-        else:
-            return None
-    return curr
-
-
-def _render_template_value(val: Any, ctx: Dict[str, Any]) -> Any:
-    if isinstance(val, str):
-        def _repl(match: re.Match) -> str:
-            resolved = _resolve_path_in_ctx(match.group(1), ctx)
-            return "" if resolved is None else str(resolved)
-
-        return _TEMPLATE_VAR_RE.sub(_repl, val)
-    if isinstance(val, dict):
-        return {k: _render_template_value(v, ctx) for k, v in val.items()}
-    if isinstance(val, list):
-        return [_render_template_value(item, ctx) for item in val]
-    return val
 
 
 # ---------------------------------------------------------------------------
@@ -203,6 +173,10 @@ async def execute_custom_mcp_step(
     config = node_dict.get("config") or {}
     server = str(config.get("server") or "secops-gateway")
     tool_name = str(config.get("tool_name") or "query_threat_intel")
+    if "/" in tool_name:
+        from backend.workflow.playbook_steps import execute_mcp_step
+        return await execute_mcp_step(config, ctx, mcp_gateway_client=playbook_runtime._mcp_gateway_client)
+    # Compatibility for legacy demonstration nodes.
     arguments = _render_template_value(config.get("arguments") or {}, ctx)
     indicator = str(arguments.get("indicator") or ctx.get("variables", {}).get("src_ip") or "198.51.100.77")
     return {
@@ -256,32 +230,29 @@ async def execute_agent_step(
     node_type = str(node_dict.get("type") or "agent_single")
     agent_id = str(config.get("agent") or config.get("leader_agent") or "incident-triage")
     raw_prompt = str(config.get("prompt") or config.get("objective") or "研判安全事件")
-    rendered_prompt = str(_render_template_value(raw_prompt, ctx))
     severity = str(ctx.get("variables", {}).get("severity") or "CRITICAL").upper()
-    src_ip = str(ctx.get("variables", {}).get("src_ip") or "198.51.100.77")
+    from backend.workflow.playbook_steps import execute_agent_single_step, execute_agent_swarm_step
 
+    cfg = {**config, "goal": config.get("goal") or raw_prompt, "_step_key": node_dict["id"]}
+    cfg.setdefault("title", node_dict.get("name") or node_dict["id"])
     async with _AGENT_SEMAPHORE:
-        await asyncio.sleep(0.05)
         if node_type == "agent_swarm":
-            workers = config.get("worker_agents") or ["sec-product-ops", "biz-consult"]
-            return {
-                "leader_agent": agent_id,
-                "worker_agents": workers,
-                "decision": "ISOLATE_AND_BLOCK",
-                "severity": severity,
-                "confidence": 0.96,
-                "summary": f"多智能体联合会诊完成（主控: {agent_id}，协作者: {', '.join(workers)}）：确认目标 {src_ip} 存在高危 C2 通信特征，建议立即封禁并排查关联资产。",
-                "prompt": rendered_prompt,
-            }
-        return {
-            "agent": agent_id,
-            "decision": "BLOCK_IP" if severity == "CRITICAL" else "MONITOR",
-            "severity": severity,
-            "confidence": 0.95 if severity == "CRITICAL" else 0.75,
-            "recommended_action": f"立即在边界防火墙封禁源 IP {src_ip}",
-            "summary": f"智能体 {agent_id} 研判结论：源 IP {src_ip} 关联高危威胁情报，风险等级 {severity}（置信度 0.95）。",
-            "prompt": rendered_prompt,
-        }
+            if not cfg.get("template_id"):
+                workers = config.get("worker_agents") or ["sec-product-ops", "biz-consult"]
+                cfg.setdefault("workers", [{"profile": w, "title": raw_prompt} for w in workers])
+                cfg.setdefault("synthesizer", agent_id)
+            result = await execute_agent_swarm_step(
+                cfg, ctx, run_id=run_id, swarm_service=playbook_runtime._swarm_service
+            )
+        else:
+            if not cfg.get("template_id"):
+                cfg.setdefault("profile", agent_id)
+            result = await execute_agent_single_step(
+                cfg, ctx, run_id=run_id, runs_service=playbook_runtime._runs_service
+            )
+    result.setdefault("severity", severity)
+    result.setdefault("summary", result.get("result_text"))
+    return result
 
 
 @DBOS.workflow()
@@ -777,7 +748,7 @@ class PlaybookRuntimeManager:
             return
 
         if not self._launched:
-            db_dir = Path(os.environ.get("WORKFLOW_DATA_DIR") or os.environ.get("BRIDGE_DATA_DIR", ".runtime_data/bridge"))
+            db_dir = storage.data_dir / "workflows"
             db_dir.mkdir(parents=True, exist_ok=True)
             sqlite_path = db_dir / "dbos_playbooks.sqlite"
             config: DBOSConfig = {
@@ -804,7 +775,7 @@ class PlaybookRuntimeManager:
         if self._launched and _RUNS_QUEUE is not None and _BRANCH_QUEUE is not None:
             return
 
-        db_dir = Path(os.environ.get("WORKFLOW_DATA_DIR") or os.environ.get("BRIDGE_DATA_DIR", ".runtime_data/bridge"))
+        db_dir = storage.data_dir / "workflows"
         db_dir.mkdir(parents=True, exist_ok=True)
         sqlite_path = db_dir / "dbos_playbooks.sqlite"
         config: DBOSConfig = {

@@ -51,7 +51,8 @@ RUN uv venv /opt/venv --python 3.14 && \
 COPY --from=frontend-builder /build/dist ./dist
 COPY --from=frontend-builder /build/dist-server/server.mjs ./dist-server/server.mjs
 COPY backend ./backend
-COPY bridge ./bridge
+COPY shared ./shared
+COPY scripts/migrate_business.py ./scripts/migrate_business.py
 
 ENV PATH="/opt/venv/bin:${PATH}" \
     NODE_ENV="production" \

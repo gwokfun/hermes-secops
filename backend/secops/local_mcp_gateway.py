@@ -27,13 +27,11 @@ from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 
-from bridge.config import bridge_settings
 
 app = FastAPI(title="SecOps Local Dev MCP Gateway", version="1.2.0")
 
 GATEWAY_TOKEN = os.getenv("MCP_GATEWAY_TOKEN", "").strip()
-BRIDGE_INTERNAL_URL = os.getenv("BRIDGE_INTERNAL_URL", f"http://127.0.0.1:{bridge_settings.port}").strip().rstrip("/")
-BRIDGE_SERVICE_TOKEN = os.getenv("BRIDGE_SERVICE_TOKEN", "").strip() or bridge_settings.service_token
+BACKEND_INTERNAL_URL = os.getenv("BACKEND_INTERNAL_URL", f"http://127.0.0.1:{os.getenv('FASTAPI_PORT', '18080')}").strip().rstrip("/")
 
 CATALOG_TOOLS: List[Dict[str, Any]] = [
     # ---- WAF (Intranet + Cross-Network out-net) ----
@@ -411,18 +409,17 @@ CATALOG_TOOLS: List[Dict[str, Any]] = [
 _TOOLS_BY_NAME = {t["name"]: t for t in CATALOG_TOOLS}
 
 
-def _call_bridge_json(
+def _call_backend_json(
     method: str,
     path: str,
     body: Optional[Dict[str, Any]] = None,
     profile: str = "incident-triage",
 ) -> Dict[str, Any]:
-    url = f"{BRIDGE_INTERNAL_URL}{path}"
+    url = f"{BACKEND_INTERNAL_URL}{path}"
     headers = {
         "Accept": "application/json",
-        "X-Bridge-Token": BRIDGE_SERVICE_TOKEN,
-        "X-User-Id": profile or "incident-triage",
-        "X-User-Role": "platform_admin",
+        "X-Dev-User-Id": profile or "incident-triage",
+        "X-Dev-Role": "platform_admin",
     }
     data = None
     if body is not None:
@@ -435,9 +432,9 @@ def _call_bridge_json(
             return json.loads(raw) if raw else {"ok": True}
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
-        return {"error": f"Bridge HTTP {exc.code}", "detail": err_body[:400]}
+        return {"error": f"Backend HTTP {exc.code}", "detail": err_body[:400]}
     except Exception as exc:
-        return {"error": f"Bridge unreachable: {exc}"}
+        return {"error": f"Backend unreachable: {exc}"}
 
 
 def _now_iso() -> str:
@@ -1046,20 +1043,20 @@ def _execute_tool(name: str, args: Dict[str, Any], profile: str) -> Dict[str, An
         qs: Dict[str, Any] = {"status": "active", "limit": int(args.get("limit") or 20)}
         if args.get("severity"):
             qs["severity"] = str(args["severity"])
-        return _call_bridge_json("GET", f"/api/v1/incidents?{urllib.parse.urlencode(qs)}", profile=profile)
+        return _call_backend_json("GET", f"/api/v1/incidents?{urllib.parse.urlencode(qs)}", profile=profile)
     if name == "incident/get_detail":
         inc_id = urllib.parse.quote(str(args.get("incident_id") or "seed-inc-powershell-c2"), safe="")
-        return _call_bridge_json("GET", f"/api/v1/incidents/{inc_id}", profile=profile)
+        return _call_backend_json("GET", f"/api/v1/incidents/{inc_id}", profile=profile)
     if name == "incident/list_alerts":
         qs = {"limit": int(args.get("limit") or 20)}
         if args.get("status"):
             qs["status"] = str(args["status"])
         if args.get("severity"):
             qs["severity"] = str(args["severity"])
-        return _call_bridge_json("GET", f"/api/v1/alerts?{urllib.parse.urlencode(qs)}", profile=profile)
+        return _call_backend_json("GET", f"/api/v1/alerts?{urllib.parse.urlencode(qs)}", profile=profile)
     if name == "incident/add_finding":
         inc_id = urllib.parse.quote(str(args.get("incident_id") or ""), safe="")
-        return _call_bridge_json(
+        return _call_backend_json(
             "POST",
             f"/api/v1/incidents/{inc_id}/comments",
             {"content": str(args.get("content") or ""), "actor_type": "agent", "event_type": "agent_finding"},
@@ -1068,7 +1065,7 @@ def _execute_tool(name: str, args: Dict[str, Any], profile: str) -> Dict[str, An
     if name == "incident/append_iocs":
         inc_id = urllib.parse.quote(str(args.get("incident_id") or ""), safe="")
         arts = args.get("artifacts") if isinstance(args.get("artifacts"), list) else []
-        return _call_bridge_json(
+        return _call_backend_json(
             "POST",
             f"/api/v1/incidents/{inc_id}/artifacts",
             {"artifacts": arts, "actor_type": "agent"},
@@ -1076,7 +1073,7 @@ def _execute_tool(name: str, args: Dict[str, Any], profile: str) -> Dict[str, An
         )
     if name == "incident/update_verdict":
         inc_id = urllib.parse.quote(str(args.get("incident_id") or ""), safe="")
-        return _call_bridge_json(
+        return _call_backend_json(
             "POST",
             f"/api/v1/incidents/{inc_id}/verdict",
             {

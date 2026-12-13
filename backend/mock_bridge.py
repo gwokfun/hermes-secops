@@ -12,13 +12,13 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from backend.errors import ErrorCode, raise_api_error
 from backend.platform_deps import CurrentUser
-from bridge.incident_service import IncidentService, VERDICT_OUTPUT_SCHEMA
-from bridge.local_mcp_gateway import (
+from backend.secops.incident_service import IncidentService, VERDICT_OUTPUT_SCHEMA
+from backend.secops.local_mcp_gateway import (
     simulate_asset_lookup,
     simulate_ioc_enrichment,
     simulate_whois_lookup,
 )
-from bridge.task_templates import (
+from shared.task_templates import (
     BUILTIN_SINGLE_TASK_TEMPLATES,
     DEFAULT_SINGLE_TASK_TIMEOUT_SEC,
     DEFAULT_SWARM_TIMEOUT_SEC,
@@ -1195,7 +1195,7 @@ class MockBridgeStore:
             if added & high_risk_ids:
                 high_risk_granted = True
         if "gateway_tools" in payload and payload["gateway_tools"] is not None:
-            from bridge.mcp_gateway import infer_tool_risk, parse_gateway_tool_name
+            from shared.mcp_gateway import infer_tool_risk, parse_gateway_tool_name
 
             prev_gw = set(p.get("gateway_tools") or [])
             added_gw = set(payload["gateway_tools"]) - prev_gw
@@ -1447,8 +1447,8 @@ class MockBridgeStore:
         return item
 
     def _build_mock_gateway_cache(self) -> Dict[str, Any]:
-        from bridge.local_mcp_gateway import CATALOG_TOOLS
-        from bridge.mcp_gateway import normalize_gateway_tool
+        from backend.secops.local_mcp_gateway import CATALOG_TOOLS
+        from shared.mcp_gateway import normalize_gateway_tool
 
         tools = [t for t in (normalize_gateway_tool(raw) for raw in CATALOG_TOOLS) if t]
         return {
@@ -1469,7 +1469,7 @@ class MockBridgeStore:
         risk_level: Optional[str] = None,
         query: Optional[str] = None,
     ) -> Dict[str, Any]:
-        from bridge.mcp_gateway import build_catalog_view
+        from shared.mcp_gateway import build_catalog_view
 
         return build_catalog_view(
             self._build_mock_gateway_cache(),
@@ -1503,7 +1503,7 @@ class MockBridgeStore:
         confirm_high_risk: bool,
         user: CurrentUser,
     ) -> Dict[str, Any]:
-        from bridge.local_mcp_gateway import _execute_tool
+        from backend.secops.local_mcp_gateway import _execute_tool
 
         catalog = self._build_mock_gateway_cache()
         meta = next((t for t in catalog["tools"] if t["name"] == tool_name), None)
@@ -3115,7 +3115,7 @@ class MockBridgeStore:
     def _ensure_mock_playbooks(self) -> None:
         if hasattr(self, "playbooks") and self.playbooks:
             return
-        from bridge.playbook_dsl import get_builtin_playbook_templates
+        from backend.workflow.playbook_dsl import get_builtin_playbook_templates
 
         now = _now_iso()
         self.playbooks: Dict[str, Dict[str, Any]] = {}
@@ -3153,7 +3153,7 @@ class MockBridgeStore:
             ]
 
     def get_playbook_capabilities(self) -> Dict[str, Any]:
-        from bridge.playbook_dsl import NODE_CATALOG
+        from backend.workflow.playbook_dsl import NODE_CATALOG
 
         mcp_list: List[Dict[str, Any]] = []
         seen_mcp: set[str] = set()
@@ -3198,8 +3198,8 @@ class MockBridgeStore:
     def ai_assist_playbook(
         self, payload: Dict[str, Any], user: Optional[Any] = None
     ) -> Dict[str, Any]:
-        from bridge.playbook_ai_tools import _synthesize_playbook_dsl
-        from bridge.playbook_dsl import validate_playbook_dsl
+        from backend.workflow.playbook_ai_tools import _synthesize_playbook_dsl
+        from backend.workflow.playbook_dsl import validate_playbook_dsl
 
         synthesized = _synthesize_playbook_dsl(
             str(payload.get("prompt") or ""),
@@ -3260,7 +3260,7 @@ class MockBridgeStore:
         playbook_id: Optional[str] = None,
         operator: str = "admin",
     ) -> Dict[str, Any]:
-        from bridge.playbook_dsl import validate_playbook_dsl
+        from backend.workflow.playbook_dsl import validate_playbook_dsl
 
         self._ensure_mock_playbooks()
         slug = (playbook_id or payload.get("id") or f"pb-{uuid.uuid4().hex[:8]}").strip().lower()
@@ -3876,6 +3876,3 @@ class MockBridgeStore:
 
 
 mock_bridge = MockBridgeStore()
-
-
-

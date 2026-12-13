@@ -3,7 +3,7 @@ import os
 import re
 import sys
 from typing import Any, Dict, List, Optional
-from fastapi import Depends, FastAPI, File, Query, Request, UploadFile, WebSocket
+from fastapi import Depends, FastAPI, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
@@ -20,17 +20,30 @@ from backend.platform_deps import (
     resolve_deeplink_context,
 )
 from backend.remote_bridge import (
-    proxy_playbook_ws_1to1,
     proxy_rest,
     proxy_sse,
     proxy_ws_1to1,
 )
 
+from backend.lifecycle import lifespan
+from backend.tools import proxy as tool_proxy
+from backend.tools.profiles import profile_request
+from backend.tools.policy import policy
+from backend.runtime_client import gateway
+from backend.scheduler.routes import router as scheduler_router
+from backend.workflow.routes import router as workflow_router
+from backend.secops.routes import router as secops_router
+from backend.services import incident_service
+
 app = FastAPI(
+    lifespan=lifespan,
     title="SecOps Platform Backend (v1.2)",
     version="1.2.0",
-    description="Ultra-thin FastAPI platform backend supporting BRIDGE_MODE=mock|remote & AUTH_MODE=dev|platform",
+    description="SecOps business and workflow service supporting BRIDGE_MODE=mock|remote & AUTH_MODE=dev|platform",
 )
+
+app.include_router(tool_proxy.router)
+app.mount("/internal/mcp", tool_proxy.endpoint)
 
 _cors_origins = list(settings.cors_allowed_origins)
 _cors_regex = (
@@ -276,42 +289,6 @@ class SingleTaskSubmitBody(BaseModel):
     timeout_sec: Optional[int] = None
 
 
-class ScheduledTaskBody(BaseModel):
-    name: str
-    description: str = ""
-    enabled: bool = True
-    target_type: str  # single | swarm
-    source_mode: str = "template"  # template | custom
-    template_id: Optional[str] = None
-    variables: Dict[str, Any] = {}
-    custom_payload: Dict[str, Any] = {}
-    cron_expr: str
-    timezone: str = "Asia/Shanghai"
-    overlap_policy: str = "skip"
-    timeout_sec: Optional[int] = None
-
-
-class ScheduledTaskPatchBody(BaseModel):
-    name: Optional[str] = None
-    description: Optional[str] = None
-    enabled: Optional[bool] = None
-    target_type: Optional[str] = None
-    source_mode: Optional[str] = None
-    template_id: Optional[str] = None
-    variables: Optional[Dict[str, Any]] = None
-    custom_payload: Optional[Dict[str, Any]] = None
-    cron_expr: Optional[str] = None
-    timezone: Optional[str] = None
-    overlap_policy: Optional[str] = None
-    timeout_sec: Optional[int] = None
-
-
-class CronPreviewBody(BaseModel):
-    cron_expr: str
-    timezone: str = "Asia/Shanghai"
-    count: int = 3
-
-
 # ==================== Health & Platform Meta ====================
 
 
@@ -349,7 +326,7 @@ async def list_agents(
     user: CurrentUser = Depends(get_current_user),
 ):
     if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/agents", user)
+        return await profile_request(request, "/api/v1/agents", user)
     agents = mock_bridge.list_enabled_agents() if enabled else mock_bridge.list_profiles()
     return {"items": agents}
 
@@ -374,13 +351,13 @@ async def create_conversation(
     # Platform backend resolves alert/ticket deep-link context from platform MySQL before forwarding
     title = body.title
     initial_context = body.initial_context
-    if body.source_type in ("alert", "ticket") and body.source_id and not initial_context:
+    if body.source_type in ("alert", "ticket", "incident") and body.source_id and not initial_context:
         resolved = await resolve_deeplink_context(body.source_type, body.source_id, user)
         title = title or resolved["title"]
         initial_context = resolved["context_markdown"]
 
     if settings.bridge_mode == "remote":
-        return await proxy_rest(
+        response = await proxy_rest(
             request,
             "/api/v1/conversations",
             user,
@@ -393,15 +370,31 @@ async def create_conversation(
             },
         )
 
-    conv = mock_bridge.create_conversation(
-        user=user,
-        profile_name=body.profile,
-        title=title,
-        source_type=body.source_type,
-        source_id=body.source_id,
-        initial_context=initial_context,
-    )
-    return {"conversation": conv}
+        if response.status_code >= 300:
+            return response
+        conv = json.loads(response.body)["conversation"]
+    else:
+        conv = mock_bridge.create_conversation(
+            user=user, profile_name=body.profile, title=title, source_type=body.source_type,
+            source_id=body.source_id, initial_context=initial_context,
+        )
+        response = {"conversation": conv}
+
+    if body.source_type == "incident" and body.source_id:
+        try:
+            incident_service.add_link(
+                body.source_id,
+                link_type="conversation",
+                target_id=conv["id"],
+                title=conv.get("title") or f"事件研判对话 ({body.profile})",
+                meta={"profile": body.profile},
+                operator=user.user_id,
+                auto_advance_status="triaging",
+                timeline_summary=f"发起事件研判对话（智能体：{body.profile}，会话 {conv['id']}）",
+            )
+        except Exception:
+            pass
+    return response
 
 
 @app.patch("/api/v1/conversations/{conversation_id}/archive")
@@ -478,7 +471,7 @@ async def list_profiles(
     request: Request, user: CurrentUser = Depends(get_current_user)
 ):
     if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/profiles", user)
+        return await profile_request(request, "/api/v1/profiles", user)
     return {"items": mock_bridge.list_profiles()}
 
 
@@ -500,7 +493,7 @@ async def create_profile(
 ):
     require_platform_admin(user)
     if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/profiles", user)
+        return await profile_request(request, "/api/v1/profiles", user, body)
     profile = mock_bridge.create_profile(body.model_dump(), user)
     return {
         "profile": profile,
@@ -518,7 +511,7 @@ async def get_profile_upstream_diff(
 ):
     require_manage_profile(user, name)
     if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/profiles/{name}/upstream-diff", user)
+        return await profile_request(request, f"/api/v1/profiles/{name}/upstream-diff", user)
     return {"diff": mock_bridge.get_profile_upstream_diff(name)}
 
 
@@ -531,7 +524,7 @@ async def sync_profile_upstream(
 ):
     require_manage_profile(user, name)
     if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/profiles/{name}/upstream-sync", user)
+        return await profile_request(request, f"/api/v1/profiles/{name}/upstream-sync", user)
     return mock_bridge.sync_profile_upstream(name, body.model_dump(), user)
 
 
@@ -544,7 +537,7 @@ async def perform_profile_upstream_action(
 ):
     require_manage_profile(user, name)
     if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/profiles/{name}/upstream-action", user)
+        return await profile_request(request, f"/api/v1/profiles/{name}/upstream-action", user)
     return mock_bridge.perform_profile_upstream_action(name, body.action, user)
 
 
@@ -553,7 +546,7 @@ async def get_profile(
     request: Request, name: str, user: CurrentUser = Depends(get_current_user)
 ):
     if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/profiles/{name}", user)
+        return await profile_request(request, f"/api/v1/profiles/{name}", user)
     return {"profile": mock_bridge.get_profile(name)}
 
 
@@ -566,7 +559,7 @@ async def update_profile(
 ):
     require_manage_profile(user, name)
     if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/profiles/{name}", user)
+        return await profile_request(request, f"/api/v1/profiles/{name}", user, body)
     profile = mock_bridge.update_profile(name, body.model_dump(exclude_unset=True), user)
     return {"profile": profile}
 
@@ -580,7 +573,7 @@ async def update_prompts(
 ):
     require_manage_profile(user, name)
     if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/profiles/{name}/prompts", user)
+        return await profile_request(request, f"/api/v1/profiles/{name}/prompts", user)
     profile = mock_bridge.update_profile(name, body.model_dump(), user)
     return {"profile": profile}
 
@@ -594,7 +587,7 @@ async def delete_profile(
 ):
     require_platform_admin(user)
     if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/profiles/{name}", user)
+        return await profile_request(request, f"/api/v1/profiles/{name}", user)
     mock_bridge.delete_profile(name, user)
     return {"ok": True, "action": "deleted" if delete_files else "deleted", "direct_reference": False}
 
@@ -605,7 +598,7 @@ async def restart_profile(
 ):
     require_manage_profile(user, name)
     if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/profiles/{name}/restart", user)
+        return await profile_request(request, f"/api/v1/profiles/{name}/restart", user)
     profile = mock_bridge.restart_profile(name, user)
     return {"profile": profile}
 
@@ -693,7 +686,8 @@ async def get_mcp_gateway_catalog(
     user: CurrentUser = Depends(get_current_user),
 ):
     if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/mcp-gateway/catalog", user)
+        await policy().bootstrap()
+        return policy().view(service_type=service_type, network_zone=network_zone, risk_level=risk_level, query=q)
     return mock_bridge.get_mcp_gateway_catalog(
         service_type=service_type,
         network_zone=network_zone,
@@ -710,8 +704,24 @@ async def sync_mcp_gateway_catalog(
     if user.role not in ("platform_admin", "agent_admin"):
         raise_api_error(403, ErrorCode.FORBIDDEN, "仅管理员可执行内部 MCP Gateway 目录刷新同步")
     if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/mcp-gateway/sync", user)
+        await policy().sync()
+        policy().audit(user.user_id,"global","","","sync")
+        return policy().view()
     return mock_bridge.sync_mcp_gateway_catalog(user)
+
+
+class GatewayAgentSwitch(BaseModel):
+    tool_name: str
+    enabled: bool
+
+
+@app.patch("/api/v1/mcp-gateway/tools/agent-access")
+async def set_gateway_agent_access(body: GatewayAgentSwitch, user: CurrentUser = Depends(get_current_user)):
+    require_platform_admin(user)
+    if settings.bridge_mode != "remote":
+        raise_api_error(400, ErrorCode.BAD_REQUEST, "离线模拟模式未启用网关代理")
+    policy().toggle(body.tool_name, body.enabled, user.user_id)
+    return policy().view()
 
 
 @app.post("/api/v1/mcp-gateway/tools/test")
@@ -722,7 +732,14 @@ async def test_mcp_gateway_tool(
 ):
     require_platform_admin(user)
     if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/mcp-gateway/tools/test", user)
+        tool = next((t for t in policy().catalog()["tools"] if t["name"] == body.tool_name),None)
+        if not tool:
+            raise_api_error(404, ErrorCode.NOT_FOUND, "工具不存在")
+        if tool["risk_level"] == "high" and not body.confirm_high_risk:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "请确认高风险工具操作")
+        result = await gateway.call_tool(body.tool_name,body.arguments,profile_name=f"admin-test:{user.user_id}")
+        policy().audit(user.user_id,"admin-test","",body.tool_name,"ok" if result["ok"] else "error",result["latency_ms"])
+        return result
     return mock_bridge.test_mcp_gateway_tool(
         body.tool_name, body.arguments, body.confirm_high_risk, user
     )
@@ -1658,1233 +1675,7 @@ async def cancel_single_task(
     return {"task": _mock_task_to_run(mock_bridge.cancel_task(task_id))}
 
 
-# ==================== 11. Scheduled Tasks (Internal Console Only, v3.0) ====================
 
-
-@app.post("/api/v1/scheduled-tasks/preview-cron")
-async def preview_scheduled_task_cron(
-    request: Request,
-    body: CronPreviewBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/scheduled-tasks/preview-cron", user)
-    return {
-        "next_runs": mock_bridge.preview_cron(
-            body.cron_expr, body.timezone, max(1, min(10, body.count))
-        )
-    }
-
-
-@app.get("/api/v1/scheduled-tasks")
-async def list_scheduled_tasks(
-    request: Request,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/scheduled-tasks", user)
-    items = list(mock_bridge.scheduled_tasks.values())
-    items.sort(key=lambda x: x["created_at"], reverse=True)
-    return {"items": items}
-
-
-@app.post("/api/v1/scheduled-tasks")
-async def create_scheduled_task(
-    request: Request,
-    body: ScheduledTaskBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/scheduled-tasks", user)
-    created = mock_bridge.create_scheduled_task(body.model_dump(), user)
-    return JSONResponse(status_code=201, content={"schedule": created})
-
-
-@app.get("/api/v1/scheduled-tasks/{schedule_id}")
-async def get_scheduled_task(
-    request: Request,
-    schedule_id: str,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/scheduled-tasks/{schedule_id}", user)
-    sched = mock_bridge.scheduled_tasks.get(schedule_id)
-    if not sched:
-        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到定时任务 [{schedule_id}]")
-    return {"schedule": sched, "runs": mock_bridge.schedule_runs.get(schedule_id, [])}
-
-
-@app.patch("/api/v1/scheduled-tasks/{schedule_id}")
-async def update_scheduled_task(
-    request: Request,
-    schedule_id: str,
-    body: ScheduledTaskPatchBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/scheduled-tasks/{schedule_id}", user)
-    updated = mock_bridge.update_scheduled_task(schedule_id, body.model_dump(exclude_unset=True))
-    return {"schedule": updated}
-
-
-@app.delete("/api/v1/scheduled-tasks/{schedule_id}")
-async def delete_scheduled_task(
-    request: Request,
-    schedule_id: str,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/scheduled-tasks/{schedule_id}", user)
-    mock_bridge.delete_scheduled_task(schedule_id)
-    return {"ok": True, "deleted": True}
-
-
-@app.post("/api/v1/scheduled-tasks/{schedule_id}/trigger")
-async def trigger_scheduled_task_now(
-    request: Request,
-    schedule_id: str,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/scheduled-tasks/{schedule_id}/trigger", user)
-    run_rec, sched = await mock_bridge.trigger_scheduled_task(schedule_id, user)
-    return {"run": run_rec, "schedule": sched}
-
-
-@app.get("/api/v1/scheduled-tasks/{schedule_id}/runs")
-async def list_scheduled_task_runs(
-    request: Request,
-    schedule_id: str,
-    limit: int = Query(default=50, ge=1, le=200),
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/scheduled-tasks/{schedule_id}/runs", user)
-    if schedule_id not in mock_bridge.scheduled_tasks:
-        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到定时任务 [{schedule_id}]")
-    return {"items": mock_bridge.schedule_runs.get(schedule_id, [])[:limit]}
-
-
-# ==================== 12. Playbook Orchestration (v4.0 — DBOS Transact) ====================
-
-
-class PlaybookSaveBody(BaseModel):
-    id: Optional[str] = None
-    name: str
-    category: str = "事件处置"
-    description: str = ""
-    status: str = "draft"
-    dsl: Dict[str, Any]
-    change_note: str = ""
-
-
-class PlaybookPatchBody(BaseModel):
-    name: Optional[str] = None
-    category: Optional[str] = None
-    description: Optional[str] = None
-    status: Optional[str] = None
-    dsl: Optional[Dict[str, Any]] = None
-    change_note: Optional[str] = None
-
-
-class PlaybookPublishBody(BaseModel):
-    change_note: str = ""
-
-
-class PlaybookValidateBody(BaseModel):
-    dsl: Dict[str, Any]
-
-
-class PlaybookAiAssistBody(BaseModel):
-    prompt: str
-    agent: str = "incident-triage"
-    current_dsl: Optional[Dict[str, Any]] = None
-    playbook_id: Optional[str] = None
-    auto_save: bool = False
-    playbook_name: Optional[str] = None
-    category: str = "事件处置"
-
-
-class PlaybookRunBody(BaseModel):
-    variables: Dict[str, Any] = {}
-    trigger_source: str = "manual"
-    idempotency_key: Optional[str] = None
-
-
-class PlaybookForkBody(BaseModel):
-    start_step: int = 1
-
-
-class PlaybookApprovalDecisionBody(BaseModel):
-    decision: str
-    comment: str = ""
-
-
-@app.get("/api/v1/playbooks/capabilities")
-async def get_playbook_capabilities_api(
-    request: Request,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/playbooks/capabilities", user)
-    return mock_bridge.get_playbook_capabilities()
-
-
-@app.post("/api/v1/playbooks/ai-assist")
-async def ai_assist_playbook_api(
-    request: Request,
-    body: PlaybookAiAssistBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    require_manage_profile(user)
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/playbooks/ai-assist", user, timeout_sec=180.0)
-    from bridge.playbook_ai_tools import _synthesize_playbook_dsl
-    from bridge.playbook_dsl import validate_playbook_dsl
-
-    syn = _synthesize_playbook_dsl(body.prompt, body.current_dsl)
-    parsed, errors = validate_playbook_dsl(syn["dsl"])
-    saved = None
-    if body.auto_save and parsed:
-        saved = mock_bridge.save_playbook(
-            {
-                "id": body.playbook_id,
-                "name": body.playbook_name or syn["name"],
-                "category": body.category or syn["category"],
-                "description": syn["description"],
-                "status": "draft",
-                "dsl": parsed.model_dump(),
-            },
-            playbook_id=body.playbook_id,
-            operator=user.user_id,
-        )
-    return {
-        "name": body.playbook_name or syn["name"],
-        "category": body.category or syn["category"],
-        "description": syn["description"],
-        "dsl": parsed.model_dump() if parsed else syn["dsl"],
-        "validation": {"valid": len(errors) == 0, "errors": errors},
-        "explanation": "已根据安全运营需求生成剧本 DAG 拓扑。",
-        "saved_playbook": saved,
-    }
-
-
-@app.post("/api/v1/playbooks/validate")
-async def validate_playbook_api(
-    request: Request,
-    body: PlaybookValidateBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/playbooks/validate", user)
-    from bridge.playbook_dsl import validate_playbook_dsl
-
-    parsed, errors = validate_playbook_dsl(body.dsl)
-    return {
-        "valid": len(errors) == 0 and parsed is not None,
-        "errors": errors,
-        "normalized_dsl": parsed.model_dump() if parsed else None,
-    }
-
-
-@app.get("/api/v1/playbooks/runs")
-async def list_playbook_runs_api(
-    request: Request,
-    playbook_id: Optional[str] = None,
-    status: Optional[str] = None,
-    limit: int = Query(default=50, ge=1, le=200),
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/playbooks/runs", user)
-    mock_bridge._ensure_mock_playbooks()
-    items = list(mock_bridge.playbook_runs.values())
-    if playbook_id:
-        items = [x for x in items if x["playbook_id"] == playbook_id]
-    if status:
-        items = [x for x in items if x["status"] == status]
-    items.sort(key=lambda x: x["started_at"], reverse=True)
-    return {"items": items[:limit]}
-
-
-@app.get("/api/v1/playbooks/runs/{run_id}")
-async def get_playbook_run_detail_api(
-    request: Request,
-    run_id: str,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/playbooks/runs/{run_id}", user)
-    mock_bridge._ensure_mock_playbooks()
-    run = mock_bridge.playbook_runs.get(run_id)
-    if not run:
-        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到剧本运行记录 [{run_id}]")
-    steps = mock_bridge.playbook_step_logs.get(run_id, [])
-    approvals = [a for a in mock_bridge.playbook_approvals.values() if a["run_id"] == run_id]
-    return {"run": run, "steps": steps, "approvals": approvals}
-
-
-@app.post("/api/v1/playbooks/runs/{run_id}/cancel")
-async def cancel_playbook_run_api(
-    request: Request,
-    run_id: str,
-    user: CurrentUser = Depends(get_current_user),
-):
-    require_manage_profile(user)
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/playbooks/runs/{run_id}/cancel", user)
-    mock_bridge._ensure_mock_playbooks()
-    run = mock_bridge.playbook_runs.get(run_id)
-    if not run:
-        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到剧本运行记录 [{run_id}]")
-    run["status"] = "cancelled"
-    return {"run": run}
-
-
-@app.post("/api/v1/playbooks/runs/{run_id}/fork")
-async def fork_playbook_run_api(
-    request: Request,
-    run_id: str,
-    body: PlaybookForkBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    require_manage_profile(user)
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/playbooks/runs/{run_id}/fork", user)
-    mock_bridge._ensure_mock_playbooks()
-    orig = mock_bridge.playbook_runs.get(run_id)
-    if not orig:
-        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到剧本运行记录 [{run_id}]")
-    forked = mock_bridge.start_mock_playbook_run(
-        orig["playbook_id"],
-        variables=orig.get("trigger_payload") or {},
-        trigger_source="fork",
-        operator=user.user_id,
-    )
-    forked["forked_from_run_id"] = run_id
-    forked["forked_from_step"] = body.start_step
-    mock_bridge.playbook_runs[forked["id"]] = forked
-    return JSONResponse(status_code=201, content={"run": forked})
-
-
-@app.get("/api/v1/playbooks/approvals")
-async def list_playbook_approvals_api(
-    request: Request,
-    status: Optional[str] = None,
-    run_id: Optional[str] = None,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/playbooks/approvals", user)
-    mock_bridge._ensure_mock_playbooks()
-    items = list(mock_bridge.playbook_approvals.values())
-    if status:
-        items = [x for x in items if x["status"] == status]
-    if run_id:
-        items = [x for x in items if x["run_id"] == run_id]
-    items.sort(key=lambda x: x["created_at"], reverse=True)
-    return {"items": items}
-
-
-@app.post("/api/v1/playbooks/approvals/{approval_id}/decide")
-async def decide_playbook_approval_api(
-    request: Request,
-    approval_id: str,
-    body: PlaybookApprovalDecisionBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    require_manage_profile(user)
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/playbooks/approvals/{approval_id}/decide", user)
-    updated = mock_bridge.decide_mock_playbook_approval(
-        approval_id, decision=body.decision, operator=user.user_id, comment=body.comment
-    )
-    return {"approval": updated}
-
-
-@app.get("/api/v1/playbooks")
-async def list_playbooks_api(
-    request: Request,
-    category: Optional[str] = None,
-    status: Optional[str] = None,
-    q: Optional[str] = None,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/playbooks", user)
-    return {"items": mock_bridge.list_playbooks(category=category, status=status, q=q)}
-
-
-@app.post("/api/v1/playbooks")
-async def create_playbook_api(
-    request: Request,
-    body: PlaybookSaveBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    require_manage_profile(user)
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/playbooks", user)
-    created = mock_bridge.save_playbook(
-        body.model_dump(exclude_none=True), playbook_id=body.id, operator=user.user_id
-    )
-    return JSONResponse(status_code=201, content={"playbook": created})
-
-
-@app.get("/api/v1/playbooks/{playbook_id}")
-async def get_playbook_api(
-    request: Request,
-    playbook_id: str,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/playbooks/{playbook_id}", user)
-    pb = mock_bridge.get_playbook(playbook_id)
-    versions = mock_bridge.playbook_versions.get(pb["id"], [])
-    return {"playbook": pb, "versions": versions}
-
-
-@app.put("/api/v1/playbooks/{playbook_id}")
-async def update_playbook_api(
-    request: Request,
-    playbook_id: str,
-    body: PlaybookPatchBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    require_manage_profile(user)
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/playbooks/{playbook_id}", user)
-    updated = mock_bridge.save_playbook(
-        body.model_dump(exclude_unset=True), playbook_id=playbook_id, operator=user.user_id
-    )
-    return {"playbook": updated}
-
-
-@app.delete("/api/v1/playbooks/{playbook_id}")
-async def delete_playbook_api(
-    request: Request,
-    playbook_id: str,
-    user: CurrentUser = Depends(get_current_user),
-):
-    require_manage_profile(user)
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/playbooks/{playbook_id}", user)
-    mock_bridge.delete_playbook(playbook_id)
-    return {"ok": True, "deleted": True}
-
-
-@app.post("/api/v1/playbooks/{playbook_id}/publish")
-async def publish_playbook_api(
-    request: Request,
-    playbook_id: str,
-    body: PlaybookPublishBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    require_manage_profile(user)
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/playbooks/{playbook_id}/publish", user)
-    published = mock_bridge.publish_playbook(
-        playbook_id, change_note=body.change_note, operator=user.user_id
-    )
-    return {"playbook": published}
-
-
-@app.get("/api/v1/playbooks/{playbook_id}/versions")
-async def list_playbook_versions_api(
-    request: Request,
-    playbook_id: str,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/playbooks/{playbook_id}/versions", user)
-    pb = mock_bridge.get_playbook(playbook_id)
-    return {"items": mock_bridge.playbook_versions.get(pb["id"], [])}
-
-
-@app.post("/api/v1/playbooks/{playbook_id}/run")
-async def run_playbook_api(
-    request: Request,
-    playbook_id: str,
-    body: PlaybookRunBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    require_manage_profile(user)
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/playbooks/{playbook_id}/run", user)
-    run = mock_bridge.start_mock_playbook_run(
-        playbook_id,
-        variables=body.variables,
-        trigger_source=body.trigger_source or "manual",
-        idempotency_key=body.idempotency_key,
-        operator=user.user_id,
-    )
-    return JSONResponse(status_code=201, content={"run": run})
-
-
-@app.post("/api/v1/playbooks/{playbook_id}/webhook")
-async def webhook_trigger_playbook_api(
-    request: Request,
-    playbook_id: str,
-    user: CurrentUser = Depends(get_current_user),
-):
-    require_manage_profile(user)
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/playbooks/{playbook_id}/webhook", user)
-    try:
-        payload = await request.json()
-        if not isinstance(payload, dict):
-            payload = {"data": payload}
-    except Exception:
-        payload = {}
-    idem = request.headers.get("x-idempotency-key") or str(payload.get("idempotency_key") or "").strip() or None
-    variables = payload.get("variables") if isinstance(payload.get("variables"), dict) else payload
-    run = mock_bridge.start_mock_playbook_run(
-        playbook_id,
-        variables=variables,
-        trigger_source="webhook",
-        idempotency_key=idem,
-        operator=user.user_id,
-    )
-    return JSONResponse(status_code=202, content={"run": run})
-
-
-@app.websocket("/ws/v1/playbooks/runs/{run_id}")
-async def ws_playbook_run(
-    websocket: WebSocket,
-    run_id: str,
-    after_seq: int = Query(default=0),
-):
-    try:
-        user = await get_current_ws_user(websocket)
-    except PlatformApiError as exc:
-        await websocket.accept()
-        await websocket.send_json(
-            {"seq": after_seq, "type": "error", "code": exc.code, "message": exc.message}
-        )
-        await websocket.close(code=1008)
-        return
-
-    if settings.bridge_mode == "remote":
-        await proxy_playbook_ws_1to1(websocket, run_id, after_seq, user)
-    else:
-        await websocket.accept()
-        mock_bridge._ensure_mock_playbooks()
-        steps = mock_bridge.playbook_step_logs.get(run_id, [])
-        for step in steps:
-            if step["step_seq"] > after_seq:
-                await websocket.send_json(
-                    {
-                        "seq": step["step_seq"],
-                        "run_id": run_id,
-                        "type": f"step.{step['status']}",
-                        "timestamp": step["started_at"],
-                        "step": step,
-                    }
-                )
-        await websocket.close()
-
-
-# ==================== 11. Alert & Incident Hub (v5.0 — Single-Admin) ====================
-
-
-class AlertCreateBody(BaseModel):
-    id: Optional[str] = None
-    external_id: Optional[str] = None
-    fingerprint: Optional[str] = None
-    source: str = "manual"
-    rule_id: str = ""
-    rule_name: str = ""
-    title: str
-    description: str = ""
-    severity: str = "medium"
-    asset: str = ""
-    src_ip: str = ""
-    dst_ip: str = ""
-    mitre_tactic: str = ""
-    mitre_technique: str = ""
-    raw_payload: Dict[str, Any] = {}
-    auto_promote: bool = False
-    dedup_key: Optional[str] = None
-
-
-class AlertPatchBody(BaseModel):
-    status: Optional[str] = None
-    severity: Optional[str] = None
-
-
-class AlertPromoteBody(BaseModel):
-    target_incident_id: Optional[str] = None
-    title: Optional[str] = None
-    category: Optional[str] = None
-    dedup_key: Optional[str] = None
-
-
-class AlertBatchBody(BaseModel):
-    alert_ids: List[str] = []
-    action: str
-    target_incident_id: Optional[str] = None
-    title: Optional[str] = None
-    category: Optional[str] = None
-
-
-class IncidentBatchBody(BaseModel):
-    incident_ids: List[str] = []
-    action: str
-    status: Optional[str] = None
-    resolution_summary: Optional[str] = None
-
-
-class IncidentCreateBody(BaseModel):
-    id: Optional[str] = None
-    title: str
-    summary: str = ""
-    category: str = "intrusion"
-    severity: str = "high"
-    priority: Optional[str] = None
-    source_type: str = "manual"
-    source_id: Optional[str] = None
-    dedup_key: Optional[str] = None
-    affected_assets: List[str] = []
-    mitre_techniques: List[str] = []
-    tags: List[str] = []
-    assignee: Optional[str] = None
-    raw_text: Optional[str] = None
-    artifacts: List[Dict[str, Any]] = []
-
-
-class IncidentPatchBody(BaseModel):
-    title: Optional[str] = None
-    summary: Optional[str] = None
-    category: Optional[str] = None
-    severity: Optional[str] = None
-    status: Optional[str] = None
-    priority: Optional[str] = None
-    assignee: Optional[str] = None
-    tags: Optional[List[str]] = None
-    affected_assets: Optional[List[str]] = None
-    resolution_summary: Optional[str] = None
-
-
-class IncidentCommentBody(BaseModel):
-    content: str
-    actor_type: str = "user"
-    event_type: str = "comment"
-
-
-class IncidentNoteBody(BaseModel):
-    content: str
-    note_type: str = "manual_note"
-    title: Optional[str] = None
-    actor_type: str = "user"
-    actor_id: Optional[str] = None
-    source_type: Optional[str] = None
-    source_id: Optional[str] = None
-    verdict_candidate: Optional[Dict[str, Any]] = None
-    metadata: Optional[Dict[str, Any]] = None
-
-
-class IncidentArtifactsBody(BaseModel):
-    artifacts: List[Dict[str, Any]] = []
-    actor_type: str = "user"
-
-
-class IncidentVerdictBody(BaseModel):
-    verdict: str
-    confidence: Optional[float] = None
-    recommended_severity: Optional[str] = None
-    summary: str
-    evidence: List[str] = []
-    recommended_actions: List[str] = []
-    extracted_iocs: List[Dict[str, Any]] = []
-    source_type: Optional[str] = None
-    source_id: Optional[str] = None
-    agent: Optional[str] = None
-
-
-class IncidentTriageBody(BaseModel):
-    mode: str = "single"
-    agent: str = "incident-triage"
-    note: str = ""
-
-
-class IncidentRunPlaybookBody(BaseModel):
-    playbook_id: str = "tpl-pb-high-risk-triage"
-    variables: Dict[str, Any] = {}
-    selected_iocs: List[str] = []
-
-
-class IncidentArchiveKbBody(BaseModel):
-    kb_id: str = "kb-soc-runbooks"
-
-
-class LookupTableSaveBody(BaseModel):
-    id: Optional[str] = None
-    name: Optional[str] = None
-    description: Optional[str] = None
-    key_type: Optional[str] = None
-    entries: Optional[List[Any]] = None
-
-
-class AutomationRuleSaveBody(BaseModel):
-    id: Optional[str] = None
-    name: Optional[str] = None
-    description: Optional[str] = None
-    event_type: Optional[str] = None
-    enabled: Optional[bool] = None
-    priority: Optional[int] = None
-    conditions: Optional[List[Dict[str, Any]]] = None
-    actions: Optional[List[Dict[str, Any]]] = None
-
-
-class AutomationRuleTestBody(BaseModel):
-    sample_payload: Dict[str, Any] = {}
-
-
-class ArtifactEnrichBody(BaseModel):
-    artifact_ids: List[str] = []
-    value: Optional[str] = None
-    artifact_type: Optional[str] = None
-
-
-class IncidentTaskCreateBody(BaseModel):
-    id: Optional[str] = None
-    title: str
-    status: str = "pending"
-    priority: str = "P1"
-    assignee: str = "admin"
-    playbook_id: Optional[str] = None
-    notes: str = ""
-    due_at: Optional[str] = None
-
-
-class IncidentTaskPatchBody(BaseModel):
-    title: Optional[str] = None
-    status: Optional[str] = None
-    priority: Optional[str] = None
-    assignee: Optional[str] = None
-    playbook_id: Optional[str] = None
-    notes: Optional[str] = None
-
-
-class IncidentCommandBody(BaseModel):
-    command_text: str
-
-
-@app.get("/api/v1/alerts")
-async def list_alerts_api(
-    request: Request,
-    status: Optional[str] = None,
-    severity: Optional[str] = None,
-    source: Optional[str] = None,
-    incident_id: Optional[str] = None,
-    q: Optional[str] = None,
-    limit: int = Query(default=100, ge=1, le=300),
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/alerts", user)
-    return mock_bridge._ensure_mock_incidents().list_alerts(
-        status=status, severity=severity, source=source, incident_id=incident_id, q=q, limit=limit
-    )
-
-
-@app.post("/api/v1/alerts")
-async def create_alert_api(
-    request: Request,
-    body: AlertCreateBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/alerts", user)
-    st, alert, folded, promoted_inc = mock_bridge._ensure_mock_incidents().ingest_alert(
-        body.model_dump(exclude_none=True), operator=user.user_id
-    )
-    return JSONResponse(
-        status_code=st,
-        content={"alert": alert, "folded": folded, "incident": promoted_inc},
-    )
-
-
-@app.post("/api/v1/alerts/batch")
-async def batch_alerts_api(
-    request: Request,
-    body: AlertBatchBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/alerts/batch", user)
-    return mock_bridge._ensure_mock_incidents().batch_alerts(
-        body.alert_ids,
-        body.action,
-        target_incident_id=body.target_incident_id,
-        title=body.title,
-        category=body.category,
-        operator=user.user_id,
-    )
-
-
-@app.get("/api/v1/alerts/{alert_id}")
-async def get_alert_api(
-    request: Request,
-    alert_id: str,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/alerts/{alert_id}", user)
-    return {"alert": mock_bridge._ensure_mock_incidents().get_alert(alert_id)}
-
-
-@app.patch("/api/v1/alerts/{alert_id}")
-async def patch_alert_api(
-    request: Request,
-    alert_id: str,
-    body: AlertPatchBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/alerts/{alert_id}", user)
-    updated = mock_bridge._ensure_mock_incidents().update_alert(
-        alert_id, status=body.status, severity=body.severity
-    )
-    return {"alert": updated}
-
-
-@app.post("/api/v1/alerts/{alert_id}/promote")
-async def promote_alert_api(
-    request: Request,
-    alert_id: str,
-    body: AlertPromoteBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/alerts/{alert_id}/promote", user)
-    inc, alt = mock_bridge._ensure_mock_incidents().promote_alert(
-        alert_id,
-        target_incident_id=body.target_incident_id,
-        title=body.title,
-        category=body.category,
-        dedup_key=body.dedup_key,
-        operator=user.user_id,
-    )
-    return JSONResponse(status_code=201, content={"incident": inc, "alert": alt})
-
-
-@app.get("/api/v1/incidents")
-async def list_incidents_api(
-    request: Request,
-    status: Optional[str] = None,
-    severity: Optional[str] = None,
-    verdict: Optional[str] = None,
-    q: Optional[str] = None,
-    limit: int = Query(default=100, ge=1, le=300),
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/incidents", user)
-    return mock_bridge._ensure_mock_incidents().list_incidents(
-        status=status, severity=severity, verdict=verdict, q=q, limit=limit
-    )
-
-
-@app.post("/api/v1/incidents")
-async def create_incident_api(
-    request: Request,
-    body: IncidentCreateBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/incidents", user)
-    created = mock_bridge._ensure_mock_incidents().create_incident(
-        body.model_dump(exclude_none=True), operator=user.user_id
-    )
-    return JSONResponse(status_code=201, content={"incident": created})
-
-
-@app.get("/api/v1/incidents/by-artifact")
-async def find_incidents_by_artifact_api(
-    request: Request,
-    value: str = Query(..., min_length=1, max_length=512),
-    artifact_type: Optional[str] = None,
-    exclude_incident_id: Optional[str] = None,
-    limit: int = Query(default=20, ge=1, le=100),
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/incidents/by-artifact", user)
-    return mock_bridge._ensure_mock_incidents().find_incidents_by_artifact(
-        value,
-        artifact_type=artifact_type,
-        exclude_incident_id=exclude_incident_id,
-        limit=limit,
-    )
-
-
-@app.post("/api/v1/incidents/batch")
-async def batch_incidents_api(
-    request: Request,
-    body: IncidentBatchBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/incidents/batch", user)
-    return mock_bridge._ensure_mock_incidents().batch_incidents(
-        body.incident_ids,
-        body.action,
-        status=body.status,
-        resolution_summary=body.resolution_summary,
-        operator=user.user_id,
-    )
-
-
-@app.get("/api/v1/incidents/lookup-tables")
-async def list_lookup_tables_api(
-    request: Request,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/incidents/lookup-tables", user)
-    return mock_bridge._ensure_mock_incidents().list_lookup_tables()
-
-
-@app.post("/api/v1/incidents/lookup-tables")
-async def create_lookup_table_api(
-    request: Request,
-    body: LookupTableSaveBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/incidents/lookup-tables", user)
-    tbl = mock_bridge._ensure_mock_incidents().save_lookup_table(
-        body.model_dump(exclude_unset=True), operator=user.user_id
-    )
-    return JSONResponse(status_code=201, content={"table": tbl})
-
-
-@app.patch("/api/v1/incidents/lookup-tables/{table_id}")
-async def patch_lookup_table_api(
-    request: Request,
-    table_id: str,
-    body: LookupTableSaveBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/incidents/lookup-tables/{table_id}", user)
-    tbl = mock_bridge._ensure_mock_incidents().save_lookup_table(
-        body.model_dump(exclude_unset=True), table_id=table_id, operator=user.user_id
-    )
-    return {"table": tbl}
-
-
-@app.delete("/api/v1/incidents/lookup-tables/{table_id}")
-async def delete_lookup_table_api(
-    request: Request,
-    table_id: str,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/incidents/lookup-tables/{table_id}", user)
-    return mock_bridge._ensure_mock_incidents().delete_lookup_table(table_id)
-
-
-@app.get("/api/v1/incidents/automation-rules")
-async def list_automation_rules_api(
-    request: Request,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/incidents/automation-rules", user)
-    return mock_bridge._ensure_mock_incidents().list_automation_rules()
-
-
-@app.post("/api/v1/incidents/automation-rules")
-async def create_automation_rule_api(
-    request: Request,
-    body: AutomationRuleSaveBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/incidents/automation-rules", user)
-    rule = mock_bridge._ensure_mock_incidents().save_automation_rule(
-        body.model_dump(exclude_unset=True), operator=user.user_id
-    )
-    return JSONResponse(status_code=201, content={"rule": rule})
-
-
-@app.patch("/api/v1/incidents/automation-rules/{rule_id}")
-async def patch_automation_rule_api(
-    request: Request,
-    rule_id: str,
-    body: AutomationRuleSaveBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/incidents/automation-rules/{rule_id}", user)
-    rule = mock_bridge._ensure_mock_incidents().save_automation_rule(
-        body.model_dump(exclude_unset=True), rule_id=rule_id, operator=user.user_id
-    )
-    return {"rule": rule}
-
-
-@app.delete("/api/v1/incidents/automation-rules/{rule_id}")
-async def delete_automation_rule_api(
-    request: Request,
-    rule_id: str,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/incidents/automation-rules/{rule_id}", user)
-    return mock_bridge._ensure_mock_incidents().delete_automation_rule(rule_id)
-
-
-@app.post("/api/v1/incidents/automation-rules/{rule_id}/test")
-async def test_automation_rule_api(
-    request: Request,
-    rule_id: str,
-    body: AutomationRuleTestBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/incidents/automation-rules/{rule_id}/test", user)
-    return mock_bridge._ensure_mock_incidents().test_automation_rule(rule_id, body.sample_payload)
-
-
-@app.get("/api/v1/incidents/metrics")
-async def get_incident_metrics_api(
-    request: Request,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/incidents/metrics", user)
-    return mock_bridge._ensure_mock_incidents().get_incident_metrics()
-
-
-@app.get("/api/v1/incidents/{incident_id}")
-async def get_incident_detail_api(
-    request: Request,
-    incident_id: str,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}", user)
-    return mock_bridge._ensure_mock_incidents().get_incident_detail(incident_id)
-
-
-@app.patch("/api/v1/incidents/{incident_id}")
-async def patch_incident_api(
-    request: Request,
-    incident_id: str,
-    body: IncidentPatchBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}", user)
-    updated = mock_bridge._ensure_mock_incidents().update_incident(
-        incident_id, body.model_dump(exclude_unset=True), operator=user.user_id
-    )
-    return {"incident": updated}
-
-
-@app.post("/api/v1/incidents/{incident_id}/comments")
-async def add_incident_comment_api(
-    request: Request,
-    incident_id: str,
-    body: IncidentCommentBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/comments", user)
-    res = mock_bridge._ensure_mock_incidents().add_comment(
-        incident_id,
-        content=body.content,
-        operator=user.user_id,
-        actor_type=body.actor_type or "user",
-        event_type=body.event_type or "comment",
-    )
-    return JSONResponse(status_code=201, content=res)
-
-
-@app.post("/api/v1/incidents/{incident_id}/notes")
-async def add_incident_note_api(
-    request: Request,
-    incident_id: str,
-    body: IncidentNoteBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/notes", user)
-    res = mock_bridge._ensure_mock_incidents().add_followup_note(
-        incident_id,
-        content=body.content,
-        note_type=body.note_type or "manual_note",
-        title=body.title or "",
-        operator=(body.actor_id or "").strip() or user.user_id,
-        actor_type=body.actor_type or "user",
-        source_type=body.source_type,
-        source_id=body.source_id,
-        verdict_candidate=body.verdict_candidate,
-        metadata=body.metadata,
-    )
-    return JSONResponse(status_code=201, content=res)
-
-
-@app.post("/api/v1/incidents/{incident_id}/artifacts")
-async def upsert_incident_artifacts_api(
-    request: Request,
-    incident_id: str,
-    body: IncidentArtifactsBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/artifacts", user)
-    return mock_bridge._ensure_mock_incidents().upsert_artifacts(
-        incident_id,
-        body.artifacts,
-        operator=user.user_id,
-        actor_type=body.actor_type or "user",
-    )
-
-
-@app.post("/api/v1/incidents/{incident_id}/verdict")
-async def update_incident_verdict_api(
-    request: Request,
-    incident_id: str,
-    body: IncidentVerdictBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/verdict", user)
-    updated = mock_bridge._ensure_mock_incidents().update_verdict(
-        incident_id,
-        body.model_dump(exclude_none=True),
-        operator=body.agent or user.user_id,
-        actor_type="agent" if body.agent else "user",
-    )
-    return {"incident": updated}
-
-
-@app.post("/api/v1/incidents/{incident_id}/actions/triage")
-async def incident_action_triage_api(
-    request: Request,
-    incident_id: str,
-    body: IncidentTriageBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/actions/triage", user)
-    res = mock_bridge.trigger_mock_incident_triage(
-        incident_id, mode=body.mode, agent=body.agent, note=body.note, user=user
-    )
-    return JSONResponse(status_code=201, content=res)
-
-
-@app.post("/api/v1/incidents/{incident_id}/actions/run-playbook")
-async def incident_action_run_playbook_api(
-    request: Request,
-    incident_id: str,
-    body: IncidentRunPlaybookBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/actions/run-playbook", user)
-    res = mock_bridge.trigger_mock_incident_playbook(
-        incident_id,
-        playbook_id=body.playbook_id,
-        variables=body.variables,
-        selected_iocs=body.selected_iocs,
-        operator=user.user_id,
-    )
-    return JSONResponse(status_code=201, content=res)
-
-
-@app.post("/api/v1/incidents/{incident_id}/actions/archive-kb")
-async def incident_action_archive_kb_api(
-    request: Request,
-    incident_id: str,
-    body: IncidentArchiveKbBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/actions/archive-kb", user)
-    res = mock_bridge.archive_mock_incident_kb(
-        incident_id, kb_id=body.kb_id, operator=user.user_id
-    )
-    return JSONResponse(status_code=201, content=res)
-
-
-@app.post("/api/v1/incidents/{incident_id}/artifacts/enrich")
-async def enrich_incident_artifacts_api(
-    request: Request,
-    incident_id: str,
-    body: ArtifactEnrichBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/artifacts/enrich", user)
-    return mock_bridge.enrich_mock_incident_artifacts(
-        incident_id,
-        artifact_ids=body.artifact_ids,
-        value=body.value,
-        artifact_type=body.artifact_type,
-        operator=user.user_id,
-    )
-
-
-@app.post("/api/v1/incidents/{incident_id}/tasks")
-async def create_incident_task_api(
-    request: Request,
-    incident_id: str,
-    body: IncidentTaskCreateBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/tasks", user)
-    task = mock_bridge._ensure_mock_incidents().create_incident_task(
-        incident_id, body.model_dump(exclude_none=True), operator=user.user_id
-    )
-    return JSONResponse(status_code=201, content={"task": task})
-
-
-@app.patch("/api/v1/incidents/{incident_id}/tasks/{task_id}")
-async def patch_incident_task_api(
-    request: Request,
-    incident_id: str,
-    task_id: str,
-    body: IncidentTaskPatchBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/tasks/{task_id}", user)
-    task = mock_bridge._ensure_mock_incidents().update_incident_task(
-        incident_id, task_id, body.model_dump(exclude_unset=True), operator=user.user_id
-    )
-    return {"task": task}
-
-
-@app.delete("/api/v1/incidents/{incident_id}/tasks/{task_id}")
-async def delete_incident_task_api(
-    request: Request,
-    incident_id: str,
-    task_id: str,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/tasks/{task_id}", user)
-    return mock_bridge._ensure_mock_incidents().delete_incident_task(
-        incident_id, task_id, operator=user.user_id
-    )
-
-
-@app.post("/api/v1/incidents/{incident_id}/commands")
-async def execute_incident_command_api(
-    request: Request,
-    incident_id: str,
-    body: IncidentCommandBody,
-    user: CurrentUser = Depends(get_current_user),
-):
-    if settings.bridge_mode == "remote":
-        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/commands", user)
-    res = mock_bridge.execute_mock_incident_command(
-        incident_id, command_text=body.command_text, user=user
-    )
-    return JSONResponse(status_code=201, content=res)
-
-
+app.include_router(scheduler_router)
+app.include_router(workflow_router)
+app.include_router(secops_router)

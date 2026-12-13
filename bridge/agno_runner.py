@@ -12,12 +12,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
-from backend.errors import ErrorCode, PlatformApiError, raise_api_error
+from shared.errors import ErrorCode, PlatformApiError, raise_api_error
 from bridge.agno_runtime import AgnoClient
 from bridge.config import bridge_settings
 from bridge.process_pool import process_pool
 from bridge.storage import storage
-from bridge.task_templates import (
+from shared.task_templates import (
     DEFAULT_SINGLE_TASK_TIMEOUT_SEC,
     compose_single_task_prompt,
     evaluate_criteria_results,

@@ -12,18 +12,26 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import httpx
 
-from backend.errors import ErrorCode, raise_api_error
-from bridge.config import BridgeSettings, bridge_settings
+from shared.errors import ErrorCode, raise_api_error
 
-logger = logging.getLogger("secops.bridge.mcp_gateway")
+
+@dataclass(frozen=True)
+class GatewaySettings:
+    mcp_gateway_url: str = os.getenv("MCP_GATEWAY_URL", "").strip()
+    mcp_gateway_token: str = os.getenv("MCP_GATEWAY_TOKEN", "").strip()
+    mcp_gateway_timeout_sec: float = max(2, float(os.getenv("MCP_GATEWAY_TIMEOUT_SEC","15")))
+
+logger = logging.getLogger("secops.shared.mcp_gateway")
 
 TOOL_NAME_RE = re.compile(r"^(?!out-net/agent/)[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$")
 
@@ -268,12 +276,12 @@ def _parse_mcp_http_response(resp: httpx.Response) -> Dict[str, Any]:
 class McpGatewayClient:
     """Async MCP Streamable HTTP client bound strictly to env-configured MCP_GATEWAY_URL."""
 
-    def __init__(self, settings: Optional[BridgeSettings] = None) -> None:
+    def __init__(self, settings: Optional[GatewaySettings] = None) -> None:
         self._settings = settings
 
     @property
-    def cfg(self) -> BridgeSettings:
-        return self._settings or bridge_settings
+    def cfg(self) -> GatewaySettings:
+        return self._settings or GatewaySettings()
 
     def _headers(self, session_id: Optional[str] = None, profile_name: Optional[str] = None) -> Dict[str, str]:
         headers = {

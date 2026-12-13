@@ -167,7 +167,7 @@ function startLocalMcpGateway(): void {
     [
       '-m',
       'uvicorn',
-      'bridge.local_mcp_gateway:app',
+      'backend.secops.local_mcp_gateway:app',
       '--host',
       BRIDGE_HOST,
       '--port',
@@ -191,16 +191,16 @@ function startLocalMcpGateway(): void {
   });
 }
 
-function startLocalAgentBridge(): void {
-  const effectiveMcpGatewayUrl =
-    process.env.MCP_GATEWAY_URL ||
-    (SHOULD_SPAWN_LOCAL_MCP_GATEWAY
-      ? `http://${BRIDGE_HOST}:${LOCAL_MCP_GATEWAY_PORT}/mcp`
-      : '');
-  const effectiveMcpGatewayToken =
-    process.env.MCP_GATEWAY_TOKEN ||
-    (SHOULD_SPAWN_LOCAL_MCP_GATEWAY ? 'dev-mcp-gateway-token' : '');
+const effectiveMcpGatewayUrl =
+  process.env.MCP_GATEWAY_URL ||
+  (SHOULD_SPAWN_LOCAL_MCP_GATEWAY
+    ? `http://${BRIDGE_HOST}:${LOCAL_MCP_GATEWAY_PORT}/mcp`
+    : '');
+const effectiveMcpGatewayToken =
+  process.env.MCP_GATEWAY_TOKEN ||
+  (SHOULD_SPAWN_LOCAL_MCP_GATEWAY ? 'dev-mcp-gateway-token' : '');
 
+function startLocalAgentBridge(): void {
   bridgeProcess = spawn(
     resolvePythonBin(),
     [
@@ -226,8 +226,9 @@ function startLocalAgentBridge(): void {
         OPENAI_BASE_URL:
           process.env.OPENAI_BASE_URL || `http://${BRIDGE_HOST}:${FAKE_LLM_PORT}/v1`,
         OPENAI_API_KEY: process.env.OPENAI_API_KEY || 'sk-stage2-local-dummy',
-        MCP_GATEWAY_URL: effectiveMcpGatewayUrl,
-        MCP_GATEWAY_TOKEN: effectiveMcpGatewayToken,
+        MCP_GATEWAY_URL: '',
+        MCP_GATEWAY_TOKEN: '',
+        BACKEND_INTERNAL_URL: `http://127.0.0.1:${FASTAPI_PORT}`,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     }
@@ -257,7 +258,7 @@ function startFastApiBackend(): void {
       'uvicorn',
       'backend.main:app',
       '--host',
-      FASTAPI_HOST,
+      process.env.FASTAPI_BIND_HOST || FASTAPI_HOST,
       '--port',
       String(FASTAPI_PORT),
       '--log-level',
@@ -270,6 +271,8 @@ function startFastApiBackend(): void {
         PYTHONPATH: buildPythonPath(),
         BRIDGE_MODE: effectiveBridgeMode,
         BRIDGE_BASE_URL: effectiveBridgeUrl,
+        MCP_GATEWAY_URL: effectiveMcpGatewayUrl,
+        MCP_GATEWAY_TOKEN: effectiveMcpGatewayToken,
         BRIDGE_SERVICE_TOKEN: process.env.BRIDGE_SERVICE_TOKEN || 'dev-bridge-token',
       },
       stdio: ['ignore', 'pipe', 'pipe'],

@@ -1,16 +1,19 @@
 """
 Native Alert & Incident Hub Service (PRD v5.0).
 
-Self-contained domain module operating on the shared `bridge.db` SQLite database
+Self-contained domain module operating on the platform `business.db` SQLite database
 via parameterized SQL queries (ready to be split into an independent container
 if production scale requires it).
 
-Tables owned (5 independent tables, zero mutation of legacy tables):
+Tables owned (8 independent tables, zero mutation of legacy tables):
   - `alerts`
   - `incidents`
   - `incident_artifacts`
   - `incident_timeline`
   - `incident_links`
+  - `incident_tasks`
+  - `incident_lookup_tables`
+  - `incident_automation_rules`
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from backend.errors import ErrorCode, PlatformApiError, raise_api_error
-from bridge.ioc_extractor import extract_iocs, normalize_artifact_value
+from backend.secops.ioc_extractor import extract_iocs, normalize_artifact_value
 
 SEED_INCIDENTS: Tuple[str, ...] = (
     "seed-inc-powershell-c2",
@@ -3947,4 +3950,3 @@ class IncidentService:
 
 def create_incident_service(storage_ref: Any) -> IncidentService:
     return IncidentService(storage_ref)
-

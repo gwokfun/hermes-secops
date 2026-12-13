@@ -23,7 +23,7 @@
 
 ```text
 浏览器 ──► secops (:3000 Express/Vue + 127.0.0.1:18080 FastAPI 平台后端)
-              │ HTTP / WS 1:1 透传 (X-Bridge-Token)
+              │ 智能体 HTTP / WS 调用 (X-Bridge-Token)
               ▼
          agent-runtime (:19000 Agent-Bridge + Agno + DBOS)
               │
@@ -31,13 +31,14 @@
          openviking (:1933 知识库 / 长期记忆 / 共享技能)
 ```
 
-[运行时架构图](docs/agno-runtime-plan-v1.md)
+[服务职责与升级](docs/backend-runtime-plan.md) · [Bridge 能力清单](docs/bridge-capabilities.md) · [MCP 授权代理](docs/mcp-authorization-proxy.md) · [运行时架构图](docs/agno-runtime-plan-v1.md)
 
 ```text
 .
 ├── src/                      # Vue 3.5 + TinyRobot + Tailwind CSS 前端
 ├── server.ts                 # Express 代理与 SPA 宿主（开发挂 Vite，生产托管 dist/）
-├── backend/                  # 极简 FastAPI 平台后端（鉴权、RBAC、API/WS 透传）
+├── backend/                  # FastAPI 业务后端（鉴权、事件、定时调度、DBOS 剧本）
+├── shared/                   # 错误响应、任务模板与 MCP 网关客户端
 ├── bridge/                   # 独立 Runtime Agent-Bridge（Agno 执行器、Git 快照、SQLite）
 ├── docker/                   # secops 与 agent-runtime 多架构 Dockerfile 及入口脚本
 ├── docker-compose.arm64.yml  # ARM64 开发环境三容器编排

@@ -26,9 +26,9 @@ from urllib.parse import urlparse
 
 import httpx
 
-from bridge.playbook_dsl import render_template_value
+from backend.workflow.playbook_dsl import render_template_value
 
-logger = logging.getLogger("bridge.playbook_steps")
+logger = logging.getLogger("backend.workflow.playbook_steps")
 
 _ALWAYS_BLOCKED_HOSTS = {
     "169.254.169.254",
@@ -258,7 +258,7 @@ async def execute_agent_single_step(
         acceptance_criteria = None
 
     started = time.perf_counter()
-    _, rec, _ = runs_service.submit_single_task(
+    rec = await runs_service.submit_single_task(
         user_id=f"playbook:{run_id}",
         agent=profile,
         title=title,
@@ -330,7 +330,7 @@ async def execute_agent_swarm_step(
     variables_str = {str(k): str(v) for k, v in variables.items()}
     timeout_sec = max(60, min(3600, int(rendered_cfg.get("timeout_sec") or 1800)))
 
-    params = swarm_service.resolve_swarm_params(
+    params = dict(
         template_id=template_id,
         variables=variables_str,
         title=str(rendered_cfg.get("title") or "").strip() or None,

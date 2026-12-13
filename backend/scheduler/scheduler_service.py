@@ -5,7 +5,7 @@ Supports standard 5-field Cron expressions (`minute hour day month weekday`),
 timezone-aware next-run calculation (default `Asia/Shanghai`), overlap guard
 (`skip` vs `allow`), time macro evaluation (`{{today}}`, `{{yesterday}}`,
 `{{run_time}}`, `{{week_start}}`), and dispatching to either Single-Shot Tasks
-or Multi-Agent Kanban Swarm Tasks.
+Multi-Agent Swarm Tasks, or Playbooks.
 
 Note: Console-only internal scheduler; not exposed as an external third-party API.
 """
@@ -13,6 +13,7 @@ Note: Console-only internal scheduler; not exposed as an external third-party AP
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import uuid
 from datetime import datetime, timedelta
@@ -20,15 +21,15 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 from backend.errors import ErrorCode, raise_api_error
-from bridge.storage import storage
-from bridge.task_templates import (
+from backend.services import storage
+from shared.task_templates import (
     DEFAULT_SINGLE_TASK_TIMEOUT_SEC,
     DEFAULT_SWARM_TIMEOUT_SEC,
     expand_time_macros_in_text,
     expand_time_macros_in_vars,
 )
 
-logger = logging.getLogger("bridge.scheduler")
+logger = logging.getLogger("backend.scheduler")
 
 
 def _parse_cron_field(
@@ -182,7 +183,7 @@ def _now_in_tz(tz_name: str = "Asia/Shanghai") -> datetime:
 SingleTriggerFn = Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]
 SwarmTriggerFn = Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]
 PlaybookTriggerFn = Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]
-ActiveCheckFn = Callable[[str, str], bool]
+ActiveCheckFn = Callable[[str, str], bool | Awaitable[bool]]
 
 
 class TaskSchedulerService:
@@ -282,7 +283,7 @@ class TaskSchedulerService:
             and sched.get("overlap_policy") == "skip"
             and sched.get("last_target_id")
             and self._active_checker
-            and self._active_checker(target_type, sched["last_target_id"])
+            and await _check_active(self._active_checker, target_type, sched["last_target_id"])
         ):
             run_rec = {
                 "id": run_id,
@@ -395,3 +396,8 @@ class TaskSchedulerService:
 
 
 scheduler_service = TaskSchedulerService()
+
+
+async def _check_active(check, *args):
+    result = check(*args)
+    return await result if inspect.isawaitable(result) else result

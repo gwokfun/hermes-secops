@@ -79,7 +79,7 @@
 | 维度 | Demo 实现（本仓库） | 生产环境复刻建议 |
 | :--- | :--- | :--- |
 | 权限体系 | 内部单管理员，无 RBAC | 按需接入企业 SSO（OIDC/SAML）+ 多角色 RBAC + API Key 粒度授权 |
-| 存储引擎 | 单机 SQLite（`bridge.db`） | 高可用 PostgreSQL / MySQL + 历史任务冷热分离与归档 |
+| 存储引擎 | 单机 SQLite（执行记录写入 `bridge.db`，定时配置与触发历史写入 `business.db`） | 高可用 PostgreSQL / MySQL + 历史任务冷热分离与归档 |
 | 并发限流（默认 3） | 进程内 `asyncio.Semaphore` | Redis 分布式信号量 / 令牌桶，支持多副本水平扩展 |
 | 同步长连接（600s/1800s） | Express / FastAPI 动态读超时 `timeout_sec + 30s` | API 网关（Nginx/Envoy/Kong）为 `/execute` 单独配置长超时与保活 |
 | 定时调度 | Bridge 内置单进程轻量 `asyncio` 轮询 | 分布式调度框架（Temporal / XXL-JOB / Celery Beat / K8s CronJob）+ 分布式锁 |

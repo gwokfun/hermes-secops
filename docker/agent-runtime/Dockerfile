@@ -19,8 +19,7 @@ COPY bridge/requirements.txt ./runtime.txt
 RUN python -m venv /opt/bridge-venv && /opt/bridge-venv/bin/pip install --no-cache-dir -r requirements.txt -r runtime.txt
 
 # 3. Copy bridge code + shared error definitions
-COPY backend/__init__.py ./backend/__init__.py
-COPY backend/errors.py ./backend/errors.py
+COPY shared ./shared
 COPY bridge ./bridge
 COPY profiles_catalog ./profiles_catalog
 COPY docker/agent-runtime/entrypoint.sh /app/entrypoint.sh

@@ -57,9 +57,7 @@ services:
       OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
       OPENAI_MODEL: "${OPENAI_MODEL:-}"
       ENABLE_FAKE_LLM: "${ENABLE_FAKE_LLM:-false}"
-      MCP_GATEWAY_URL: "${MCP_GATEWAY_URL:-}"
-      MCP_GATEWAY_TOKEN: "${MCP_GATEWAY_TOKEN:-}"
-      MCP_GATEWAY_TIMEOUT_SEC: "${MCP_GATEWAY_TIMEOUT_SEC:-20}"
+      BACKEND_INTERNAL_URL: "http://secops:18080"
     volumes:
       - agent-runtime-data:/data/bridge
     healthcheck:
@@ -73,6 +71,8 @@ services:
       - secops-net
 
   secops:
+    volumes:
+      - secops-data:/data/backend
     container_name: secops
     build:
       context: .
@@ -89,8 +89,13 @@ services:
     environment:
       NODE_ENV: "production"
       FASTAPI_PORT: "18080"
+      FASTAPI_BIND_HOST: "0.0.0.0"
       BRIDGE_MODE: "remote"
       BRIDGE_BASE_URL: "http://agent-runtime:19000"
+      BACKEND_DATA_DIR: "/data/backend"
+      MCP_GATEWAY_URL: "${MCP_GATEWAY_URL:-}"
+      MCP_GATEWAY_TOKEN: "${MCP_GATEWAY_TOKEN:-}"
+      MCP_GATEWAY_TIMEOUT_SEC: "${MCP_GATEWAY_TIMEOUT_SEC:-20}"
       BRIDGE_SERVICE_TOKEN: "${BRIDGE_SERVICE_TOKEN:-dev-bridge-token}"
       AUTH_MODE: "${AUTH_MODE:-platform}"
       PLATFORM_GATEWAY_SECRET: "${PLATFORM_GATEWAY_SECRET:-}"
@@ -110,6 +115,7 @@ services:
       - secops-net
 
 volumes:
+  secops-data:
   openviking-data:
   agent-runtime-data:
 

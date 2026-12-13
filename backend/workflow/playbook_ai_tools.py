@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
-from bridge.storage import storage
-from bridge.playbook_dsl import NODE_CATALOG, validate_playbook_dsl
+from backend.services import storage
+from backend.runtime_client import runtime_client, gateway
+from backend.tools.policy import policy
+from backend.workflow.playbook_dsl import NODE_CATALOG, validate_playbook_dsl
 
 
-def get_playbook_capabilities() -> Dict[str, Any]:
+async def get_playbook_capabilities() -> Dict[str, Any]:
     """
     Return the unified capabilities catalog for the Playbook Studio and AI authoring:
     - 14 node types with default_config
@@ -15,7 +17,10 @@ def get_playbook_capabilities() -> Dict[str, Any]:
     - Gateway deterministic security tools
     - Registered MCP servers
     """
-    profiles = storage.list_profile_configs()
+    profiles = await runtime_client.profiles()
+    if policy().state("legacy_imported"):
+        for profile in profiles:
+            policy().project(profile)
     agents = [
         {
             "id": p.get("name") or p.get("id"),
@@ -55,26 +60,26 @@ def get_playbook_capabilities() -> Dict[str, Any]:
         },
     ]
 
-    mcp_servers: List[Dict[str, Any]] = [
-        {
-            "id": "secops-gateway",
-            "name": "SecOps 安全能力网关",
-            "tools": [t["name"] for t in gateway_tools],
-        }
-    ]
-    try:
-        catalog = storage.get_mcp_gateway_catalog()
-        for item in catalog.get("mcp_servers", []):
-            if isinstance(item, dict) and item.get("id") and item.get("id") != "secops-gateway":
-                mcp_servers.append(
-                    {
-                        "id": item["id"],
-                        "name": item.get("name") or item["id"],
-                        "tools": item.get("tools") or [],
-                    }
-                )
-    except Exception:
-        pass
+    if gateway.cfg.mcp_gateway_url:
+        catalog = policy().catalog()
+        for tool in catalog.get("tools", []):
+            gateway_tools.append({
+                "name": tool["name"], "label": tool.get("label") or tool["name"],
+                "description": tool.get("description") or "",
+                "parameters": list((tool.get("input_schema") or {}).get("properties") or {}),
+            })
+    servers = {"secops-gateway": {
+        "id": "secops-gateway", "name": "SecOps 安全能力网关",
+        "tools": [t["name"] for t in gateway_tools],
+    }}
+    for profile in profiles:
+        for item in profile.get("mcp_servers") or []:
+            if isinstance(item, dict) and item.get("id"):
+                servers.setdefault(item["id"], {
+                    "id": item["id"], "name": item.get("name") or item["id"],
+                    "tools": item.get("tools") or [],
+                })
+    mcp_servers = list(servers.values())
 
     return {
         "node_catalog": NODE_CATALOG,

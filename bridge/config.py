@@ -27,9 +27,6 @@ class BridgeSettings:
     single_task_default_timeout_sec: int = 600
     single_task_default_concurrency: int = 3
     profiles_catalog_dir: Optional[Path] = None
-    mcp_gateway_url: str = ""
-    mcp_gateway_token: str = ""
-    mcp_gateway_timeout_sec: float = 15.0
 
 
 def load_bridge_settings() -> BridgeSettings:
@@ -80,9 +77,6 @@ def load_bridge_settings() -> BridgeSettings:
         if raw_catalog_dir
         else (Path(__file__).resolve().parent.parent / "profiles_catalog").resolve()
     )
-    mcp_gateway_url = os.getenv("MCP_GATEWAY_URL", "").strip()
-    mcp_gateway_token = os.getenv("MCP_GATEWAY_TOKEN", "").strip()
-    mcp_gateway_timeout_sec = max(2.0, float(os.getenv("MCP_GATEWAY_TIMEOUT_SEC", "15")))
     return BridgeSettings(
         host=host,
         port=port,
@@ -105,9 +99,6 @@ def load_bridge_settings() -> BridgeSettings:
         single_task_default_timeout_sec=single_task_default_timeout_sec,
         single_task_default_concurrency=single_task_default_concurrency,
         profiles_catalog_dir=profiles_catalog_dir,
-        mcp_gateway_url=mcp_gateway_url,
-        mcp_gateway_token=mcp_gateway_token,
-        mcp_gateway_timeout_sec=mcp_gateway_timeout_sec,
     )
 
 

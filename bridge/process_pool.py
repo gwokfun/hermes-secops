@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from backend.errors import ErrorCode, raise_api_error
+from shared.errors import ErrorCode, raise_api_error
 from bridge.agno_runtime import AgnoClient
 from bridge.config import bridge_settings
 from bridge.storage import storage

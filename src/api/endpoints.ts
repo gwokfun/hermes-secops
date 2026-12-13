@@ -268,6 +268,11 @@ export const platformApi = {
     apiRequest<McpGatewayCatalogPayload>('/api/v1/mcp-gateway/sync', {
       method: 'POST',
     }),
+  setGatewayAgentAccess: (tool_name: string, enabled: boolean) =>
+    apiRequest<McpGatewayCatalogPayload>('/api/v1/mcp-gateway/tools/agent-access', {
+      method: 'PATCH',
+      body: JSON.stringify({ tool_name, enabled }),
+    }),
   testMcpGatewayTool: (payload: {
     tool_name: string;
     arguments: Record<string, unknown>;

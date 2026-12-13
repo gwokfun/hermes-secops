@@ -28,6 +28,7 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parent.parent
 EVIDENCE_DIR = ROOT / "artifacts" / "verify" / "latest"
 BRIDGE_DATA_DIR = Path(os.getenv("BRIDGE_DATA_DIR", str(ROOT / ".runtime_data" / "bridge")))
+BACKEND_DATA_DIR = Path(os.getenv("BACKEND_DATA_DIR", str(ROOT / ".runtime_data" / "backend")))
 DB_PATH = BRIDGE_DATA_DIR / "bridge.db"
 BASE_URL = os.getenv("TEST_BASE_URL", "http://127.0.0.1:3000")
 
@@ -77,6 +78,8 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
         [
             "backend/main.py",
             "backend/errors.py",
+            "shared/errors.py",
+            "backend/runtime_client.py",
             "backend/config.py",
             "backend/platform_deps.py",
             "backend/remote_bridge.py",
@@ -97,7 +100,9 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "bridge/storage.py",
             "bridge/config.py",
             "bridge/profile_distribution.py",
-            "bridge/mcp_gateway.py",
+            "shared/mcp_gateway.py",
+            "backend/tools/",
+            "bridge/tool_client.py",
             "src/components/AgentsView.vue",
             "src/components/GatewayToolsSelector.vue",
             "src/components/ProfileUpstreamSyncDrawer.vue",
@@ -125,13 +130,21 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
     (
         "incidents",
         [
-            "bridge/ioc_extractor.py",
-            "bridge/incident_service.py",
+            "backend/secops/",
+            "backend/lifecycle.py",
+            "backend/services.py",
+            "backend/storage.py",
+            "backend/runtime_client.py",
+            "scripts/migrate_business.py",
+            "backend/secops/ioc_extractor.py",
+            "backend/secops/incident_service.py",
             "bridge/storage.py",
             "bridge/main.py",
-            "bridge/mcp_gateway.py",
-            "bridge/local_mcp_gateway.py",
-            "bridge/playbook_runtime.py",
+            "shared/mcp_gateway.py",
+            "backend/tools/",
+            "bridge/tool_client.py",
+            "backend/secops/local_mcp_gateway.py",
+            "backend/workflow/playbook_runtime.py",
             "backend/main.py",
             "backend/mock_bridge.py",
             "backend/platform_deps.py",
@@ -161,7 +174,7 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "bridge/swarm_service.py",
             "bridge/agno_workflow.py",
             "bridge/agno_runtime.py",
-            "bridge/task_templates.py",
+            "shared/task_templates.py",
             "bridge/storage.py",
             "bridge/config.py",
             "bridge/fake_openai_server.py",
@@ -175,13 +188,19 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
     (
         "task",
         [
+            "backend/scheduler/",
+            "backend/lifecycle.py",
+            "backend/services.py",
+            "backend/storage.py",
+            "backend/runtime_client.py",
+            "scripts/migrate_business.py",
             "backend/main.py",
             "backend/mock_bridge.py",
             "bridge/main.py",
             "bridge/agno_runner.py",
             "bridge/agno_runtime.py",
-            "bridge/task_templates.py",
-            "bridge/scheduler_service.py",
+            "shared/task_templates.py",
+            "backend/scheduler/scheduler_service.py",
             "bridge/fake_openai_server.py",
             "src/components/tasks/",
         ],
@@ -190,16 +209,22 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
     (
         "playbooks",
         [
+            "backend/workflow/",
+            "backend/lifecycle.py",
+            "backend/services.py",
+            "backend/storage.py",
+            "backend/runtime_client.py",
+            "scripts/migrate_business.py",
             "backend/main.py",
             "backend/remote_bridge.py",
             "backend/mock_bridge.py",
             "bridge/main.py",
             "bridge/storage.py",
-            "bridge/scheduler_service.py",
-            "bridge/playbook_dsl.py",
-            "bridge/playbook_steps.py",
-            "bridge/playbook_ai_tools.py",
-            "bridge/playbook_runtime.py",
+            "backend/scheduler/scheduler_service.py",
+            "backend/workflow/playbook_dsl.py",
+            "backend/workflow/playbook_steps.py",
+            "backend/workflow/playbook_ai_tools.py",
+            "backend/workflow/playbook_runtime.py",
             "src/api/endpoints.ts",
             "src/components/playbooks/",
             "src/components/ChatWorkspace.vue",
@@ -217,8 +242,10 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "bridge/storage.py",
             "bridge/openviking_client.py",
             "bridge/agno_runtime.py",
-            "bridge/mcp_gateway.py",
-            "bridge/local_mcp_gateway.py",
+            "shared/mcp_gateway.py",
+            "backend/tools/",
+            "bridge/tool_client.py",
+            "backend/secops/local_mcp_gateway.py",
             "knowledge-base/",
             "scripts/sync_knowledge_base.py",
             "src/components/KnowledgeMemory.vue",
@@ -343,6 +370,23 @@ def cmd_doctor() -> int:
         if not ok:
             failures.append(f"port check failed: {name} ({code})")
     checks["ports"] = ports_status
+
+    # Inspect the local service contracts without reading business payloads.
+    expected = {f"/api/v1/{name}" for name in ("alerts", "incidents", "scheduled-tasks", "playbooks", "mcp-gateway/catalog", "mcp-gateway/sync", "mcp-gateway/tools/test")}
+    paths = {}
+    for service, port in (("backend", 18080), ("bridge", 19000)):
+        code, schema = _http_json(f"http://127.0.0.1:{port}/openapi.json")
+        paths[service] = set(schema.get("paths", {})) if code == 200 and isinstance(schema, dict) else set()
+    missing = expected - paths["backend"]
+    leaked = expected & paths["bridge"]
+    private = "/internal/v1/single"
+    split_ok = not missing and not leaked and private in paths["bridge"] and private not in paths["backend"]
+    split_ok = split_ok and "/internal/mcp-token" in paths["backend"]
+    checks["service_boundaries"] = {
+        "ok": split_ok, "backend_missing": sorted(missing), "bridge_business_routes": sorted(leaked)
+    }
+    if not split_ok:
+        failures.append("backend/bridge API ownership mismatch")
 
     from importlib.metadata import version
     agno_package = "agno"
@@ -535,6 +579,7 @@ def cmd_doctor() -> int:
     print(f"[L3 doctor] {'PASS' if ok_all else 'FAIL'} | evidence: {out_path.relative_to(ROOT)}")
     for k, v in ports_status.items():
         print(f"  - {k}: {'OK' if v['ok'] else 'FAIL'} (HTTP {v['status']})")
+    print(f"  - service_boundaries: {'OK' if split_ok else 'FAIL'}")
     print(f"  - runtime_versions: {'OK' if versions_ok else 'FAIL'} (backend={be_py}, bridge={br_py}, agno={br_agno}, openviking={br_ov})")
     print(f"  - agno_sdk: {'OK' if agno_ok else 'FAIL'} ({agno_package})")
     print(f"  - pydeps_symlinks: {symlinks}")
@@ -710,6 +755,7 @@ def cmd_cleanup() -> int:
     }
     if DB_PATH.exists():
         conn = sqlite3.connect(str(DB_PATH))
+        business = sqlite3.connect(str(BACKEND_DATA_DIR / "business.db") if (BACKEND_DATA_DIR / "business.db").exists() else ":memory:")
         try:
             cur = conn.cursor()
             # Clean vrf- conversations & their messages
@@ -733,6 +779,7 @@ def cmd_cleanup() -> int:
             cur.execute(f"DELETE FROM tasks WHERE {' OR '.join(task_conds)}")
             removed["tasks"] = cur.rowcount
 
+            cur = business.cursor()
             # Clean vrf- scheduled_tasks & schedule_runs if tables exist
             has_sched_tbl = cur.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scheduled_tasks'"
@@ -759,6 +806,7 @@ def cmd_cleanup() -> int:
                     )
                     removed["scheduled_tasks"] += cur.rowcount
 
+            cur = conn.cursor()
             # Clean vrf- swarm_index rows & any matching board directories (table may not exist on older DBs)
             has_swarm_tbl = cur.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarm_index'"
@@ -842,6 +890,7 @@ def cmd_cleanup() -> int:
                 kb_ids = {k.get("id") for k in kept_kbs}
                 seed_check["kbs_ok"] = set(SEED_KBS).issubset(kb_ids)
 
+            cur = business.cursor()
             # Clean vrf- playbooks, playbook_versions, playbook_runs, playbook_step_logs, playbook_approvals
             has_pb_tbl = cur.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='playbooks'"
@@ -916,7 +965,7 @@ def cmd_cleanup() -> int:
                             except Exception:
                                 pass
                         if vrf_kb_filenames:
-                            kb_row = cur.execute(
+                            kb_row = conn.execute(
                                 "SELECT value FROM kv_state WHERE key = 'knowledge_bases'"
                             ).fetchone()
                             if kb_row:
@@ -934,7 +983,7 @@ def cmd_cleanup() -> int:
                                         kb_obj["documents"] = kept_docs
                                         kb_changed = True
                                 if kb_changed:
-                                    cur.execute(
+                                    conn.execute(
                                         "UPDATE kv_state SET value = ? WHERE key = 'knowledge_bases'",
                                         (json.dumps(kbs_json, ensure_ascii=False),),
                                     )
@@ -1022,11 +1071,16 @@ def cmd_cleanup() -> int:
                 seed_check["automation_rules_ok"] = True
 
             conn.commit()
+            for table in ("agent_tool_permissions", "gateway_audit"):
+                if business.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone():
+                    business.execute(f"DELETE FROM {table} WHERE profile LIKE 'vrf-%'")
+            business.commit()
         finally:
             conn.close()
+            business.close()
 
     # Clean vrf- DBOS workflow records in dbos_playbooks.sqlite if present
-    dbos_db = BRIDGE_DATA_DIR / "dbos_playbooks.sqlite"
+    dbos_db = BACKEND_DATA_DIR / "workflows" / "dbos_playbooks.sqlite"
     if dbos_db.exists():
         try:
             dconn = sqlite3.connect(str(dbos_db))

@@ -6,6 +6,34 @@ from typing import Any, Dict, List, Literal, Optional, Set, Tuple, Union
 
 from pydantic import BaseModel, Field, model_validator
 
+_TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}")
+
+
+def _resolve_path_in_ctx(path_str: str, ctx: Dict[str, Any]) -> Any:
+    parts = [p for p in path_str.strip().split(".") if p]
+    curr: Any = ctx
+    for p in parts:
+        if isinstance(curr, dict):
+            curr = curr.get(p)
+        else:
+            return None
+    return curr
+
+
+def render_template_value(val: Any, ctx: Dict[str, Any]) -> Any:
+    if isinstance(val, str):
+        def _repl(match: re.Match) -> str:
+            resolved = _resolve_path_in_ctx(match.group(1), ctx)
+            return "" if resolved is None else str(resolved)
+
+        return _TEMPLATE_VAR_RE.sub(_repl, val)
+    if isinstance(val, dict):
+        return {k: render_template_value(v, ctx) for k, v in val.items()}
+    if isinstance(val, list):
+        return [render_template_value(item, ctx) for item in val]
+    return val
+
+
 PLAYBOOK_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{1,63}$")
 
 NodeTypeLiteral = Literal[

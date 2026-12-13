@@ -975,13 +975,29 @@ async def tc_e3_mcp_gateway_catalog_and_granular_auth(client: httpx.AsyncClient)
         outnet_after = next(t for t in r_cat2.json()["tools"] if t["name"] == "out-net/waf/getlogs")
         assert slug in outnet_after["authorized_profiles"], outnet_after["authorized_profiles"]
 
-        # Granting high-risk gateway tool updates profile & writes high_risk mgmt_audit
+        # Granting high-risk gateway tool updates Backend grants and audit
         r_upd = await client.patch(
             f"/api/v1/profiles/{slug}",
             json={"gateway_tools": ["waf/list_rules", "out-net/waf/getlogs", "out-net/waf/block_ip"]},
         )
         assert r_upd.status_code == 200, (r_upd.status_code, r_upd.text)
         assert "out-net/waf/block_ip" in (r_upd.json()["profile"].get("gateway_tools") or [])
+        # Use the same Agno client as the runtime, including the live revocation path.
+        from bridge.tool_client import authorized_tools
+        from backend.tools.policy import alias
+        async with authorized_tools(slug) as toolkit:
+            assert set(toolkit.functions) == {alias(t) for t in r_upd.json()["profile"]["gateway_tools"]}
+            key = alias("out-net/waf/getlogs")
+            args = {"domain":"vrf-test.corp.example","limit":1}
+            result = await toolkit.session.call_tool(key,args)
+            assert "out-net/waf/getlogs" in str(result.content)
+            cleared = await client.patch(f"/api/v1/profiles/{slug}",json={"gateway_tools":[]})
+            assert cleared.status_code == 200 and cleared.json()["profile"]["gateway_tools"] == []
+            assert not await toolkit.session.list_tools()
+            denied = await toolkit.session.call_tool(key,args,raise_on_error=False)
+            assert denied.is_error
+        async with authorized_tools(slug) as empty:
+            assert empty is None
     finally:
         await client.delete(f"/api/v1/profiles/{slug}")
 

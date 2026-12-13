@@ -25,6 +25,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'close'): void;
+  (e: 'toggle-access', tool: McpGatewayToolItem): void;
   (e: 'toast', msg: string, type?: 'info' | 'success' | 'warn'): void;
 }>();
 
@@ -252,6 +253,11 @@ async function runToolTest() {
           </div>
         </div>
 
+        <button v-if="isPlatformAdmin && tool.agent_enabled !== undefined"
+          type="button" class="shrink-0 rounded-lg border px-3 py-1.5 text-xs"
+          @click="emit('toggle-access', tool)">
+          {{ tool.agent_enabled ? '停用智能体调用' : '恢复智能体调用' }}
+        </button>
         <button
           type="button"
           class="w-8 h-8 rounded-md flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#232836] shrink-0"

@@ -187,6 +187,7 @@ async def execute(name, prompt, emit=None, planning=False):
             ):
                 tool = event.tool
                 first = event.event == "ToolCallStarted"
+                result = "" if first or tool.result is None else str(tool.result)
                 await emit(
                     dict(
                         sessionUpdate="tool_call" if first else "tool_call_update",
@@ -194,7 +195,8 @@ async def execute(name, prompt, emit=None, planning=False):
                         title=tool.tool_name,
                         rawInput={},
                         status="failed" if tool.tool_call_error else "completed",
-                        content=[{"content": {"text": str(tool.result or "")[:8000]}}],
+                        content=[{"content": {"text": result[:8000]}}],
+                        rawOutput=None if first else result,
                     )
                 )
             elif event.event in ("RunError", "RunCancelled"):

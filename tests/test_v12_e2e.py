@@ -30,7 +30,7 @@ import websockets
 BASE_URL = os.getenv("TEST_BASE_URL", "http://127.0.0.1:3000")
 WS_BASE_URL = BASE_URL.replace("http://", "ws://", 1).replace("https://", "wss://", 1)
 BRIDGE_URL = os.getenv("TEST_BRIDGE_URL", "http://127.0.0.1:19000")
-BRIDGE_DATA_DIR = Path(os.getenv("BRIDGE_DATA_DIR", "/app/applet/.runtime_data/bridge"))
+BRIDGE_DATA_DIR = Path(os.getenv("BRIDGE_DATA_DIR", Path(__file__).resolve().parents[1] / ".runtime_data" / "bridge"))
 
 
 @dataclass
@@ -690,7 +690,7 @@ async def tc_c6_tool_output_and_ws_cancel_guard(client: httpx.AsyncClient) -> st
         err_ev = json.loads(await asyncio.wait_for(bad_ws.recv(), timeout=5))
         assert err_ev["type"] == "error" and err_ev["code"] == "NOT_FOUND", err_ev
 
-    # 3. Create vrf- conversation, run kb_probe to verify /tool-output, then test WS cancel on timeout prompt
+    # 3. Create vrf- conversation, run a long read-only skill probe to verify /tool-output, then test WS cancel on timeout prompt
     cr = await client.post(
         "/api/v1/conversations",
         json={"profile": "incident-triage", "title": "vrf-tool-output-and-cancel"},
@@ -699,50 +699,83 @@ async def tc_c6_tool_output_and_ws_cancel_guard(client: httpx.AsyncClient) -> st
     cid = cr.json()["conversation"]["id"]
 
     ws_uri = f"{WS_BASE_URL}/ws/v1/conversations/{cid}?after_seq=0"
-    saw_interrupted = False
+    async def active_sessions():
+        items = (await client.get("/api/v1/runtime/processes")).json()["items"]
+        return next(p["active_sessions"] for p in items if p["profile"] == "incident-triage")
+
+    async def read_until(ws, terminal):
+        events = []
+        async with asyncio.timeout(10):
+            while True:
+                event = json.loads(await ws.recv())
+                assert event["type"] != "error", event
+                events.append(event)
+                if event.get("state") == terminal or event["type"] == terminal:
+                    return events
+
+    async def ordinary_turn(ws):
+        start = time.monotonic()
+        await ws.send(json.dumps({"type": "send_message", "text": "请简短回复收到"}))
+        events = await read_until(ws, "turn_end")
+        assert not any(e["type"].startswith("tool_call") for e in events)
+        assert {e["message_id"] for e in events if e["type"] == "text_delta"} == {events[-1]["message_id"]}
+        return time.monotonic() - start
+
+    expected = "只读技能正文。" * 1600 + "vrf-end-of-output"
+    skill = "vrf-long-" + os.urandom(5).hex()
+    folder = BRIDGE_DATA_DIR / "profiles" / "incident-triage" / "skills" / skill
+    folder.mkdir(parents=True)
+    source = folder / "SKILL.md"
+    try:
+        source.write_text(f"---\nname: {skill}\ndescription: Long output test\n---\n{expected}", encoding="utf-8")
+        async with websockets.connect(ws_uri, open_timeout=10) as ws:
+            await read_until(ws, "ready")
+            await ws.send(json.dumps({"type": "send_message", "text": f"[skill_probe:{skill}] 读取技能"}))
+            events = await read_until(ws, "turn_end")
+            start, end = [e for e in events if e["type"].startswith("tool_call")]
+            assert start["type"] == "tool_call_start" and end["type"] == "tool_call_end"
+            mid = end["message_id"]
+            assert start["message_id"] == mid and end["tool_name"] == "get_skill_instructions"
+            assert end["status"] == "ok" and end["has_full_output"] is True
+            assert end["result_summary"] == expected[:8000] and "rawOutput" not in end
+            url = f"/api/v1/messages/{mid}/tool-output"
+            detail = await client.get(url)
+            assert detail.status_code == 200 and detail.json()["output"] == expected
+
+            baseline = await ordinary_turn(ws)
+            idle = await active_sessions()
+            await ws.send(json.dumps({"type": "send_message", "text": "[simulate_timeout] 测试中断"}))
+            await asyncio.sleep(0.4)
+            assert await active_sessions() == idle + 1
+            sent = time.monotonic()
+            await ws.send(json.dumps({"type": "cancel"}))
+            interrupted = await read_until(ws, "interrupted")
+            ack = time.monotonic() - sent
+            assert all(e["type"] == "status" for e in interrupted)
+            assert await active_sessions() == idle
+            stopped = time.monotonic() - sent
+            followup = await ordinary_turn(ws)
+            assert stopped < 2 and followup < baseline + 2, (stopped, baseline, followup)
+    finally:
+        source.unlink(missing_ok=True)
+        folder.rmdir()
+
     async with websockets.connect(ws_uri, open_timeout=10) as ws:
-        ready = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
-        assert ready["state"] == "ready", ready
-
-        await ws.send(json.dumps({"type": "send_message", "text": "[kb_probe] 检索 powershell c2 研判基线"}))
-        while True:
-            ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=60))
-            if ev["type"] == "error":
-                raise AssertionError(f"Unexpected WS error in tool_output probe: {ev}")
-            if ev["type"] == "turn_end":
-                break
-
-        # Trigger slow prompt and immediately cancel via WS cancel frame
-        await ws.send(json.dumps({"type": "send_message", "text": "[simulate_timeout] 测试 WS cancel 中断"}))
-        await asyncio.sleep(0.4)
-        await ws.send(json.dumps({"type": "cancel"}))
-        for _ in range(30):
-            ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
-            if ev["type"] == "status" and ev.get("state") == "interrupted":
-                saw_interrupted = True
-                break
-            if ev["type"] == "turn_end":
-                break
-
-    msgs = (await client.get(f"/api/v1/conversations/{cid}/messages?after_seq=0")).json()["items"]
-    tool_msgs = [m for m in msgs if m.get("event_type") == "tool_call" and m.get("has_full_output")]
-    tool_out_len = 0
-    if tool_msgs:
-        to_res = await client.get(f"/api/v1/messages/{tool_msgs[0]['id']}/tool-output")
-        assert to_res.status_code == 200 and len(to_res.json().get("output", "")) > 0, to_res.text
-        tool_out_len = len(to_res.json()["output"])
-        # Cross-user readonly must be rejected with 403 FORBIDDEN
-        other_res = await client.get(
-            f"/api/v1/messages/{tool_msgs[0]['id']}/tool-output",
-            headers={"X-Dev-User-Id": "vrf-other-analyst", "X-Dev-Role": "readonly"},
-        )
-        assert other_res.status_code == 403 and other_res.json()["code"] == "FORBIDDEN", (
-            other_res.status_code,
-            other_res.text,
-        )
+        replay = await read_until(ws, "ready")
+        assert [e for e in replay if e["type"] == "tool_call_end"] == [end]
+        assert len([e for e in replay if e["type"] == "text_delta"]) == 3
+        msgs = (await client.get(f"/api/v1/conversations/{cid}/messages?after_seq=0")).json()["items"]
+        tool = next(m for m in msgs if m["id"] == mid)
+        assert tool["has_full_output"] and tool["result_summary"] == end["result_summary"]
+        detail = await client.get(url)
+        assert detail.status_code == 200 and detail.json()["output"] == expected
+        other = await client.get(url, headers={"X-Dev-User-Id": "vrf-other-analyst", "X-Dev-Role": "readonly"})
+        assert other.status_code == 403 and other.json()["code"] == "FORBIDDEN", other.status_code
 
     await client.patch(f"/api/v1/conversations/{cid}/archive")
-    return f"tool-output(404+cross403+len={tool_out_len}), missing WS=NOT_FOUND, interrupted={saw_interrupted}"
+    return (f"tool-output 404/200/403, replay={len(expected)} chars, interrupted={ack:.3f}s, "
+            f"idle={stopped:.3f}s, baseline={baseline:.3f}s, followup={followup:.3f}s")
+
 
 
 # ==================== Suite D: Shared Skills & Mirror Sync ====================

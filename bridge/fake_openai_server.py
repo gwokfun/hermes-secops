@@ -141,18 +141,6 @@ def _find_kb_tool_name(tools: List[Dict[str, Any]], target: str = "kb_find") -> 
     return _find_tool_name(tools, target)
 
 
-def _extract_all_user_text(messages: List[Dict[str, Any]]) -> str:
-    parts: List[str] = []
-    for msg in messages:
-        if msg.get("role") in ("user", "system"):
-            c = msg.get("content", "")
-            if isinstance(c, str):
-                parts.append(c)
-            elif isinstance(c, list):
-                parts.append(" ".join(str(p.get("text", "")) for p in c if isinstance(p, dict)))
-    return "\n".join(parts)
-
-
 def _tool_calls_made(messages: List[Dict[str, Any]]) -> List[str]:
     names: List[str] = []
     for msg in messages:
@@ -353,10 +341,19 @@ async def chat_completions(request: Request):
     messages = body.get("messages") or []
     tools = body.get("tools") or []
     user_text = _extract_last_user_prompt(messages)
-    all_text = _extract_all_user_text(messages)
+    # Bridge prepends memory and history to the same user message.
+    # Only the current input may trigger simulation controls.
+    for tag in ("long_term_memories", "conversation_history"):
+        if user_text.startswith(f"<{tag} "):
+            _, separator, current = user_text.partition(f"</{tag}>\n\n")
+            if separator:
+                user_text = current
 
     if "[simulate_timeout]" in user_text:
-        await asyncio.sleep(12.0)
+        for _ in range(120):
+            if await request.is_disconnected():
+                return
+            await asyncio.sleep(0.1)
 
     comp_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
     created = int(time.time())
@@ -365,10 +362,11 @@ async def chat_completions(request: Request):
     called_tools = _tool_calls_made(messages)
 
     # Exercise native Agno tool calls.
-    if "[skill_probe]" in user_text and not called_tools and _find_tool_name(tools, "get_skill_instructions"):
+    skill_probe = re.search(r"\[skill_probe(?::(vrf-[a-z0-9-]+))?\]", user_text)
+    if skill_probe and not called_tools and _find_tool_name(tools, "get_skill_instructions"):
         return _build_tool_call_response(comp_id=comp_id,created=created,model=model,stream=stream,
             call_id=f"call_skill_{uuid.uuid4().hex[:8]}",tool_name="get_skill_instructions",
-            tool_args=json.dumps({"skill_name":"alert-timeline-correlator"}))
+            tool_args=json.dumps({"skill_name": skill_probe.group(1) or "alert-timeline-correlator"}))
     worker = "本节点职责 " in user_text and "本节点职责 汇总报告" not in user_text and "本节点职责 交叉核验" not in user_text
     if worker and "[sim:swarm_slow]" in user_text and not called_tools:
         await asyncio.sleep(15)
